@@ -1,109 +1,178 @@
-# llama.cpp with NVFP4 FlashAttention
+# llama.cpp • NVFP4 FlashAttention for RTX 50 series
 
-This fork adds CUDA FlashAttention for packed NVFP4 keys and values, with a native FP4 Tensor Core path for the NVIDIA RTX 50 series. The cache format is independent of the model's weight quantization.
+This fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) keeps keys and values packed in NVFP4 and uses Blackwell FP4 Tensor Cores for the query–key product on supported attention shapes. **The cache format is independent of the model weights.** You can use it with an IQ4_NL GGUF or a model that already has NVFP4 weights.
 
-[Build, run and test on RTX 50 series](docs/nvfp4-rtx50.md) · [CUDA kernel](ggml/src/ggml-cuda/fattn-nvfp4.cu) · [Upstream llama.cpp](https://github.com/ggml-org/llama.cpp)
+**The main benefit is capacity.** A block of 64 values occupies 36 bytes, including four scale bytes, compared with 128 bytes in FP16. That saves **71.875% of raw KV storage**. The overall VRAM reduction depends on weights, compute buffers and other model state.
 
-The release and CI badges below refer to upstream llama.cpp.
+On an RTX 5090, the NVFP4 kernel reduced attention latency by 20% in the tested prefill case and 10% at 8K decode. FP16 was faster at 512 and 4,096 tokens. [See all measurements](#benchmarks) before choosing a cache format.
 
-![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
-
-<div align="center">
-
-<b>LLM inference in C/C++</b>
-
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v1)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
-
-[v1.0.0](https://huggingface.co/blog/ggml-org/llama-cpp-v1) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani%20OR%20author%3Aanujj)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
-
-</div>
-
-## Description
-
-The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
-
-The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
+[Quick start](#quick-start) · [How it works](#how-it-works) · [Tests](#tests) · [Benchmarks](#benchmarks) · [Troubleshooting](#troubleshooting)
 
 ## Quick start
 
-A few options to get `llama.cpp` installed on your machine:
+The `rtx50` preset targets **Windows x64, AVX2 and CUDA SM 120a**. The tested machine used an RTX 5090 with 32 GB VRAM, an Intel Xeon E5-2699 v4, MSVC 14.44, CUDA 13.5 and CMake 4.4. Other RTX 50-series cards have different memory limits.
 
-```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
+Open an x64 Visual Studio developer PowerShell with the Windows SDK, CMake 3.23 or newer, Ninja and a CUDA toolkit supporting `sm_120a`. From the repository root, run the following commands.
 
-# powershell
-irm https://llama.app/install.ps1 | iex
+```powershell
+cmake --preset rtx50
+cmake --build --preset rtx50 --parallel 8
+.\build-rtx50\bin\llama-server.exe --list-devices
 ```
 
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
+The Release preset disables OpenSSL. Use a local GGUF file and keep the CUDA runtime and cuBLAS DLLs on PATH. The first build may download the prebuilt server UI.
 
-Once installed:
+Replace the model path and choose the CUDA device shown for your card.
 
-```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
-
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+```powershell
+.\build-rtx50\bin\llama-server.exe -m ".\models\model.gguf" --device CUDA0 -ngl 99 -c 4096 -fa on -ctk nvfp4 -ctv nvfp4 --host 127.0.0.1 --port 8080
 ```
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Llama Chat, the built-in chat app, against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+Open [the local server](http://127.0.0.1:8080) or use its [HTTP API](tools/server/README.md). The same cache flags work with `llama-cli`.
 
-## Documentation
+| Flag | Purpose |
+| --- | --- |
+| `-fa on` | Enable FlashAttention |
+| `-ctk nvfp4` | Store keys in NVFP4 |
+| `-ctv nvfp4` | Store values in NVFP4 |
 
-#### Tools
+Check the startup log for FlashAttention enabled and `K (nvfp4)` and `V (nvfp4)` on the main attention cache. The log confirms storage. To verify native FP4 execution for a particular workload, look for `flash_attn_nvfp4_mma` in a CUDA profiler trace.
 
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [Text-to-speech (TTS) models](docs/multimodal/tts.md)
-- [GBNF grammars](grammars/README.md)
+## How it works
 
-#### Development
+The [CUDA kernel](ggml/src/ggml-cuda/fattn-nvfp4.cu) processes tiles of 16 key positions across eight query heads sharing a KV head. It supports dense attention and Qwen4 sparse row lists.
 
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
+| Stage | Computation |
+| --- | --- |
+| Query packing | Four residual FP4 fragments approximate each query, limiting rounding error |
+| Query × key | Native block-scaled E2M1 FP4 Tensor Core operations with E4M3 scales and FP32 accumulation |
+| Softmax | Online FP32 maximum and sum, without materializing the full attention matrix |
+| Probabilities × value | Unpack NVFP4 values into registers and use FP16 Tensor Cores with FP32 accumulation |
+| Output | Combine partial results when the context is split across blocks |
 
-## Contributing
+The attention kernel fuses scoring, softmax and the value product. Eligible single-token decode up to 4,096 keys also packs queries inside the kernel. Prefill and longer contexts use a separate query-packing pass.
 
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
+The native path requires matching 64, 128 or 256 channel heads, a multiple of eight query heads per KV head, and a key count divisible by 16. Layout, mask and bias restrictions also apply. Dense single-token decode with 64 or 128 channels and fewer than 8,192 keys uses the vector path when available. The [dispatcher](ggml/src/ggml-cuda/fattn.cu) can select a packed vector kernel or an FP16 conversion fallback for other supported cases.
 
-## Acknowledgements
+On the RTX 5090, CUDA traces confirmed the native kernel during Qwen4 generation. Disassembly of the SM 120a build showed `OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X` for the query–key product and `HMMA.16816.F32` for the value product.
 
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [nothings/stb](https://github.com/nothings/stb) - Single-header image format decoder, used by multimodal subsystem - Public domain
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+## Tests
+
+The Windows Release build passed **45 supported CUDA backend cases** on the RTX 5090. The [test definitions](tests/test-backend-ops.cpp) cover packed cache reads and writes, per-group scales, masked keys, partial query tiles, sparse rows, split reductions and an unpadded fallback.
+
+| Test group | Result |
+| --- | ---: |
+| `FLASH_ATTN_EXT` | 15/15 |
+| `SET_ROWS`, `GET_ROWS`, `CPY` | 30/30 |
+
+```powershell
+.\build-rtx50\bin\test-backend-ops.exe test -b CUDA0 -o FLASH_ATTN_EXT -p nvfp4
+.\build-rtx50\bin\test-backend-ops.exe test -b CUDA0 -o "SET_ROWS,GET_ROWS,CPY" -p nvfp4
+```
+
+Check the printed device name and executed test counts. Unsupported variants may be skipped. A separate InternVL3.5-1B text-generation smoke test offloaded all 29 layers and generated a correct short answer with NVFP4 K and V. These checks do not establish model quality or long-context retrieval accuracy.
+
+## Benchmarks
+
+### Attention latency
+
+Median microseconds per `FLASH_ATTN_EXT` operation across three benchmark runs on the RTX 5090. **Lower is better.** Each case used 16 query heads, two KV heads, 256 channels per head and a mask. The weights of a language model are outside this measurement.
+
+| Operation | KV tokens | Query tokens | FP16 µs | NVFP4 µs | NVFP4 latency change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Prefill | 512 | 32 | 20.71 | **16.56** | −20.0% |
+| Decode | 512 | 1 | **15.56** | 18.86 | +21.2% |
+| Decode | 4,096 | 1 | **11.47** | 13.06 | +13.9% |
+| Decode | 8,192 | 1 | 13.62 | **12.20** | −10.4% |
+
+Run the paired benchmark three times and take the median of the `us/run` values for each shape and cache type.
+
+```powershell
+$cases = 'hsk=256,hsv=256,nh=2,nr23=\[8,1\],kv=(512,nb=32|512,nb=1|4096,nb=1|8192,nb=1),'
+1..3 | ForEach-Object {
+    .\build-rtx50\bin\test-backend-ops.exe perf -b CUDA0 -o FLASH_ATTN_EXT -p $cases
+}
+```
+
+### Qwen4 35B A3B server throughput
+
+Both models fit with **1,048,576 context slots allocated**. Each measured request used a **145-token prompt and 128 generated tokens**. These are short-request results. A full million-token prompt was never evaluated.
+
+The table reports median generation throughput over three requests after a short warmup. Higher is better. All rows used NVFP4 caches, so this comparison measures the effect of model selection and speculative decoding. It does not measure whole-model speedup over an FP16 cache.
+
+| GGUF weights | MTP | Generation (tokens/s) | CUDA model buffer | KV buffers including indexer |
+| --- | --- | ---: | ---: | ---: |
+| Unsloth UD-IQ4_NL | Off | **99.72** | 19,732 MiB | 7,200 MiB |
+| NVFP4-MTP-MID-HIGH | Off | 94.20 | 19,709 MiB | 7,200 MiB |
+| Unsloth UD-IQ4_NL | Two draft tokens | 92.66 | 20,299 MiB | 7,920 MiB |
+
+The buffer columns exclude compute scratch space and other allocations. The tests used the same CUDA implementation as this fork in a build that also included SM 86. The clean `rtx50` build was verified separately with the correctness suite and smoke test above.
+
+<details>
+<summary>Reproduce the server benchmark</summary>
+
+The test host had 512 GiB of system RAM. The per-layer token embedding table and vision projector stayed on CPU. The requests used text only. Start with a smaller context if memory is limited. For a split GGUF, put both shards together and pass the first one.
+
+```powershell
+$model = '.\models\Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf'
+$serverArgs = @(
+    '--model', $model, '--device', 'CUDA0', '-ngl', '999',
+    '--host', '127.0.0.1', '--port', '8080', '--jinja',
+    '--parallel', '1', '--no-kv-unified', '--ctx-size', '1048576',
+    '--batch-size', '4096', '--ubatch-size', '128',
+    '--cache-prompt', '--ctx-checkpoints', '32',
+    '--load-mode', 'none', '--lazy-mode', 'off',
+    '--override-tensor', 'per_layer_token_embd=CPU',
+    '--mmproj', '.\models\mmproj-F32.gguf', '--mmproj-device', 'none',
+    '--image-min-tokens', '2048', '--image-max-tokens', '8192',
+    '-fa', 'on', '-ctk', 'nvfp4', '-ctv', 'nvfp4'
+)
+.\build-rtx50\bin\llama-server.exe @serverArgs
+```
+
+To compare weights, change `$model` to the path of `Qwen4-35B-A3B-NVFP4-MTP-MID-HIGH.gguf` before constructing `$serverArgs`. To test the embedded MTP head on IQ4_NL, append the following options before starting the server.
+
+```powershell
+$serverArgs += @('--spec-type', 'draft-mtp', '--spec-draft-n-max', '2',
+    '--spec-draft-type-k', 'nvfp4', '--spec-draft-type-v', 'nvfp4',
+    '--spec-draft-device', 'CUDA0')
+```
+
+Run the requests from a second PowerShell window. The endpoint reports generation speed separately from prompt processing.
+
+```powershell
+function Invoke-LocalCompletion([string]$Text, [int]$Count) {
+    $body = @{
+        prompt = $Text
+        n_predict = $Count
+        temperature = 0
+        cache_prompt = $false
+        ignore_eos = $true
+    } | ConvertTo-Json
+    Invoke-RestMethod -Uri 'http://127.0.0.1:8080/completion' -Method Post -ContentType 'application/json' -Body $body
+}
+$null = Invoke-LocalCompletion 'The capital of France is' 12
+$text = 'Continue this list of positive integers in ascending order. ' + ((1..36) -join ', ') + ','
+$rates = 1..3 | ForEach-Object { (Invoke-LocalCompletion $text 128).timings.predicted_per_second }
+$rates | Sort-Object | Select-Object -Index 1
+```
+
+The counting prompt is highly predictable. MTP accepted 83 of 86 draft tokens per measured request, yet generation was slower. About 1,530 MiB of VRAM remained after the MTP run with the server loaded. Acceptance and memory headroom vary by workload. See [speculative decoding](docs/speculative.md) for additional settings.
+
+</details>
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| CUDA reports an unsupported architecture | Confirm `nvcc` supports `sm_120a` and the selected GPU is an RTX 50-series device. |
+| The server cannot find a CUDA DLL | Add the CUDA runtime and cuBLAS directories to PATH and reopen the shell. |
+| NVFP4 is missing from compiled cache pairs | Configure a fresh build directory or include `nvfp4-nvfp4` in `GGML_CUDA_FA_QUANTS`. |
+| A profiler shows the vector kernel | Check the head dimensions, GQA ratio, context length and mask against the dispatch conditions above. |
+| The server runs out of VRAM | Reduce `--ctx-size`, disable speculative decoding or reduce `--ubatch-size`. Check the actual context size in the startup log. |
+
+## Project and license
+
+Based on [ggml-org/llama.cpp at cbd157412](https://github.com/ggml-org/llama.cpp/commit/cbd1574123ad169b0cb8aaa6f0d477728418db36). The [vLLM Qwen4 NVFP4 implementation](https://github.com/vllm-project/vllm/blob/46d586a3fd4a1cfbde1e340c85cb19b230c2d7de/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py) served as a reference. This implementation runs inside ggml without a vLLM dependency.
+
+[RTX 50 build guide](docs/nvfp4-rtx50.md) · [General build options](docs/build.md) · [Server API](tools/server/README.md) · [MIT license](LICENSE)
