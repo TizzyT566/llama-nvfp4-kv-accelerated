@@ -84,6 +84,7 @@
         "name": "rtx50",
         "displayName": "RTX 50 series CUDA (Windows x64, AVX2)",
         "inherits": [ "base", "release" ],
+        "environment": { "HF_UI_VERSION": "latest" },
         "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" },
         "cacheVariables": {
             "CMAKE_C_COMPILER": "cl",
