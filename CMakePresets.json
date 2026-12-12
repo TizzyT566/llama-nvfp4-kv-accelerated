@@ -80,6 +80,29 @@
     { "name": "x64-windows-llvm-reldbg", "inherits": [ "base", "x64-windows-llvm", "reldbg" ] },
     { "name": "x64-windows-llvm+static-release", "inherits": [ "base", "x64-windows-llvm", "reldbg", "static" ] },
 
+    {
+        "name": "rtx50",
+        "displayName": "RTX 50 series CUDA (Windows x64, AVX2)",
+        "inherits": [ "base", "release" ],
+        "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" },
+        "cacheVariables": {
+            "CMAKE_C_COMPILER": "cl",
+            "CMAKE_CXX_COMPILER": "cl",
+            "CMAKE_TRY_COMPILE_CONFIGURATION": "Release",
+            "CMAKE_CUDA_ARCHITECTURES": "120a-real",
+            "GGML_CUDA": "ON",
+            "GGML_CUDA_FA": "ON",
+            "GGML_NATIVE": "OFF",
+            "GGML_AVX": "ON",
+            "GGML_AVX2": "ON",
+            "GGML_SSE42": "ON",
+            "GGML_AVX512": "OFF",
+            "GGML_AVX_VNNI": "OFF",
+            "LLAMA_BUILD_TESTS": "ON",
+            "LLAMA_BUILD_EXAMPLES": "OFF",
+            "LLAMA_OPENSSL": "OFF"
+        }
+    },
     { "name": "x64-windows-msvc-debug", "inherits": [ "base", "debug" ] },
     { "name": "x64-windows-msvc-release", "inherits": [ "base", "reldbg" ] },
     { "name": "x64-windows-msvc+static-release", "inherits": [ "base", "reldbg", "static" ] },
@@ -91,5 +114,12 @@
 
     { "name": "x64-windows-vulkan-debug", "inherits": [ "base", "vulkan", "debug" ] },
     { "name": "x64-windows-vulkan-release", "inherits": [ "base", "vulkan", "release" ] }
+  ],
+  "buildPresets": [
+    {
+        "name": "rtx50",
+        "configurePreset": "rtx50",
+        "targets": [ "llama-server", "llama-cli", "llama-bench", "llama-completion", "test-backend-ops" ]
+    }
   ]
 }

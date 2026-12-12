@@ -22,6 +22,46 @@
 *.tmp
 *.DS_Store
 
+# Local model weights and inference state
+*.safetensors
+*.safetensors.index.json
+*.ggml
+*.ckpt
+*.pth
+*.pt
+*.onnx
+*.gguf.part
+*.gguf.incomplete
+/checkpoints/
+/prompt-cache/
+
+# CUDA builds, MSVC intermediates and profiling captures
+/cmake-build-*/
+/CMakeUserPresets.json
+/CMakeCache.txt
+/CMakeFiles/
+/compile_commands.json
+/build.ninja
+/.ninja_deps
+/.ninja_log
+*.obj
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.cubin
+*.fatbin
+*.sass
+*.nsys-rep
+*.ncu-rep
+*.qdrep
+
+# Local environment overrides
+.env
+.env.*
+!.env.example
+!.env.sample
+
 # IDE / OS
 
 /.cache/

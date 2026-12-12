@@ -1,4 +1,10 @@
-# llama.cpp
+# llama.cpp with NVFP4 FlashAttention
+
+This fork adds CUDA FlashAttention for packed NVFP4 keys and values, with a native FP4 Tensor Core path for the NVIDIA RTX 50 series. The cache format is independent of the model's weight quantization.
+
+[Build, run and test on RTX 50 series](docs/nvfp4-rtx50.md) · [CUDA kernel](ggml/src/ggml-cuda/fattn-nvfp4.cu) · [Upstream llama.cpp](https://github.com/ggml-org/llama.cpp)
+
+The release and CI badges below refer to upstream llama.cpp.
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
