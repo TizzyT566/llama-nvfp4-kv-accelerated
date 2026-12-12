@@ -319,6 +319,19 @@ NVFP4 and MXFP4 layers marked as W4A16 request 8-bit activations, so on Blackwel
 
 For dense NVFP4 layers with batches of up to 24 tokens on Blackwell GPUs with compute capability 12.x (RTX 50xx, RTX PRO Blackwell, DGX Spark), the few-row MMQ path uses W4A8 at every batch size, so that the precision of a decode batch does not depend on how many sequences or draft tokens it holds. With `q4` it uses W4A4 from 6 tokens (DGX Spark: 8 tokens). MoE experts and the dense layers that the few-row MMQ path does not support keep MMVQ (W4A8) up to 8 tokens and MMQ above.
 
+### NVFP4 KV cache and FlashAttention
+
+Use `-fa on -ctk nvfp4 -ctv nvfp4` to keep both keys and values in NVFP4.
+Each group of 16 values has its own E4M3 scale. The packed cache uses 36 bytes per 64 values.
+The default CUDA build includes the `nvfp4-nvfp4` pair. Add it to `GGML_CUDA_FA_QUANTS` when reusing an older build directory or a custom list.
+
+For 64, 128 and 256 channel heads, the CUDA vector kernel reads packed K/V directly with a padded context.
+On compute capability 12.x (including RTX 50 series), compatible groups of eight query heads can also use block-scaled FP4 Tensor Cores for QK.
+This kernel uses four FP4 fragments per query, FP32 online softmax and FP16 Tensor Cores with FP32 accumulation for the value product.
+The kernel converts NVFP4 values directly into register pairs. The softmax numerator and denominator share a power-of-two multiplier to preserve small probabilities during FP16 conversion.
+For short single-token decode with up to 4096 keys and a multiple of eight splits, eight warps pack queries in shared memory inside the attention kernel. Prefill and longer contexts reuse separately packed queries. Multiple splits require a final reduction.
+Both paths support the sparse row lists used by Qwen4. Other supported layouts can use an FP16 conversion fallback.
+
 ### Unified Memory
 
 The environment variable `GGML_CUDA_ENABLE_UNIFIED_MEMORY=1` can be used to enable unified memory in Linux. This allows swapping to system RAM instead of crashing when the GPU VRAM is exhausted. In Windows this setting is available in the NVIDIA control panel as `System Memory Fallback`.
@@ -337,7 +350,7 @@ The following compilation options are also available to tweak performance:
 |-------------------------------|------------------------|---------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | GGML_CUDA_FORCE_MMQ           | Boolean                | false   | Force the use of custom matrix multiplication kernels for quantized models instead of FP16 cuBLAS even if there is no int8 tensor core implementation available (affects V100, CDNA and RDNA3+). MMQ kernels are enabled by default on GPUs with int8 tensor core support. With MMQ force enabled, speed for large batch sizes will be worse but VRAM consumption will be lower. |
 | GGML_CUDA_FORCE_CUBLAS        | Boolean                | false   | Force the use of FP16 cuBLAS instead of custom matrix multiplication kernels for quantized models. There may be issues with numerical overflows (except for V100, CDNA and RDNA4 which use FP32 compute type by default) and memory use will be higher. Prompt processing may become faster on recent datacenter GPUs (the custom kernels were tuned primarily for RTX 3000/4000).   |
-| GGML_CUDA_FA_QUANTS           | `all` or `type_K-type_V` list | q4_0-q4_0;q8_0-q8_0;f16-f16;bf16-bf16 | Select which K/V type combinations to compile the FlashAttention CUDA kernels for. `all` compiles every combination, but compilation takes much longer. Otherwise a `;`-separated list of `type_K-type_V` pairs; f16-f16 is always compiled. Combinations that were not compiled fall back to f16-f16 kernel with a warning. Legal types: f16, bf16, q4_0, q4_1, q5_0, q5_1, q8_0. |
+| GGML_CUDA_FA_QUANTS           | `all` or `type_K-type_V` list | `q4_0-q4_0;q8_0-q8_0;f16-f16;bf16-bf16;f8_e4m3-f8_e4m3;nvfp4-nvfp4` | Select the K/V type pairs to compile for CUDA FlashAttention. Separate pairs with `;` or use `all` to compile every pair. Supported types are f16, bf16, f8_e4m3, nvfp4, q4_0, q4_1, q5_0, q5_1 and q8_0. The f16-f16 kernel is always compiled and provides a fallback for omitted pairs. |
 | GGML_CUDA_FA_ALL_QUANTS       | Boolean                | false   | Deprecated alias for `GGML_CUDA_FA_QUANTS=all`.                                                                                                                                                                                                                                                                                                                               |
 
 ## MUSA

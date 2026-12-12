@@ -204,6 +204,77 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_f8_e4m3(
     return sum;
 }
 
+// Each byte stores channels i and i+8 of a 16-channel scale group.
+static __device__ __forceinline__ void fattn_load_nvfp4_4(
+        const void * row, const int64_t i, float2 (&values)[2]) {
+    const block_nvfp4 & block = ((const block_nvfp4 *) row)[i / QK_NVFP4];
+    const int sub = (i % QK_NVFP4) / QK_NVFP4_SUB;
+    uint32_t bytes;
+    const uint8_t * src = block.qs + sub*8 + (i & 7);
+    if ((uintptr_t) src % sizeof(bytes) == 0) {
+        ggml_cuda_memcpy_1<4>(&bytes, src);
+    } else {
+        ggml_cuda_memcpy_1<4, 1>(&bytes, src);
+    }
+    const uint32_t codes = (bytes >> ((i & 8) / 2)) & 0x0f0f0f0fu;
+    const float scale = ggml_cuda_ue4m3_to_fp32(block.d[sub]); // Uses the doubled E2M1 table.
+#if defined(BLACKWELL_MMA_AVAILABLE) && CUDART_VERSION >= 12080 && !defined(GGML_USE_MUSA)
+    const uint32_t packed = codes | (codes >> 4);
+#pragma unroll
+    for (int pair = 0; pair < 2; ++pair) {
+        const auto fp4x2 = (__nv_fp4x2_storage_t) (packed >> (16*pair));
+        const half2 h = static_cast<half2>(__nv_cvt_fp4x2_to_halfraw2(fp4x2, __NV_E2M1));
+        const float2 f = __half22float2(h);
+        values[pair] = make_float2(f.x*(2*scale), f.y*(2*scale));
+    }
+#else
+#pragma unroll
+    for (int pair = 0; pair < 2; ++pair) {
+        values[pair] = make_float2(scale*kvalues_fp4[(codes >> (16*pair    )) & 15],
+                                   scale*kvalues_fp4[(codes >> (16*pair + 8)) & 15]);
+    }
+#endif
+}
+
+template<int D, int nthreads>
+static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_nvfp4(
+        const char * GGML_CUDA_RESTRICT K, const void * GGML_CUDA_RESTRICT Q,
+        const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds) {
+    GGML_UNUSED_VARS(Q_q8, Q_ds);
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < D; i += 4*nthreads) {
+        float2 k[2];
+        fattn_load_nvfp4_4(K, i + 4*(threadIdx.x % nthreads), k);
+#pragma unroll
+        for (int pair = 0; pair < 2; ++pair) {
+            const int qi = i/(2*nthreads) + pair;
+#ifdef V_DOT2_F32_F16_AVAILABLE
+            ggml_cuda_mad(sum, k[pair], __half22float2(((const half2 *) Q)[qi]));
+#else
+            ggml_cuda_mad(sum, k[pair], ((const float2 *) Q)[qi]);
+#endif
+        }
+    }
+    return sum;
+}
+
+template<typename T, int ne>
+static __device__ __forceinline__ void dequantize_V_nvfp4(
+        const void * GGML_CUDA_RESTRICT V, void * GGML_CUDA_RESTRICT dst, const int64_t i) {
+    static_assert(ne == 4);
+    float2 values[2];
+    fattn_load_nvfp4_4(V, i, values);
+#pragma unroll
+    for (int pair = 0; pair < 2; ++pair) {
+        if constexpr (std::is_same_v<T, float>) {
+            ((float2 *) dst)[pair] = values[pair];
+        } else {
+            ((half2 *) dst)[pair] = __float22half2_rn(values[pair]);
+        }
+    }
+}
+
 template<int D, int nthreads>
 static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q4_0(
     const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
@@ -964,6 +1035,8 @@ constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
         return vec_dot_fattn_vec_KQ_bf16<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_F8_E4M3) {
         return vec_dot_fattn_vec_KQ_f8_e4m3<D, nthreads>;
+    } else if constexpr (type_K == GGML_TYPE_NVFP4) {
+        return vec_dot_fattn_vec_KQ_nvfp4<D, nthreads>;
     } else {
         static_assert(type_K == -1, "bad type");
         return nullptr;
@@ -988,6 +1061,8 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
         return dequantize_V_bf16<float, ne>;
     } else if constexpr (type_V == GGML_TYPE_F8_E4M3) {
         return dequantize_V_f8_e4m3<T, ne>;
+    } else if constexpr (type_V == GGML_TYPE_NVFP4) {
+        return dequantize_V_nvfp4<T, ne>;
     } else {
         static_assert(type_V == -1, "bad type");
         return nullptr;
@@ -1478,8 +1553,9 @@ void launch_fattn(
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
-    // The scan reads ncols1 mask rows per tile, including the last tile.
+    // The scan reads half2 pairs and ncols1 rows per tile, without broadcasting the sequence index.
     const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
+        mask->ne[3] == Q->ne[3] && (mask->view_offs | mask->nb[1] | mask->nb[3]) % sizeof(half2) == 0 &&
         n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);

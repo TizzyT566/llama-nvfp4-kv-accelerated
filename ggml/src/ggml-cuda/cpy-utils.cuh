@@ -186,6 +186,30 @@ static __device__ void quantize_f32_iq4_nl_block(const float * __restrict__ x, b
     y->d = sumq2 > 0 ? sumqx/sumq2 : d;
 }
 
+// Compare in the original scale: the CPU reference resolves E2M1 midpoint ties toward zero.
+static __device__ __forceinline__ uint8_t nvfp4_cache_code(float x, float d) {
+    const float a = fabsf(x);
+    const uint8_t code = (a > 0.5f*d) + (a > 1.5f*d) + (a > 2.5f*d) + (a > 3.5f*d) +
+                         (a > 5.0f*d) + (a > 7.0f*d) + (a > 10.0f*d);
+    return d == 0.0f ? 0 : code | ((x < 0 && code != 0) << 3);
+}
+
+static __device__ __forceinline__ void quantize_nvfp4_subblock(const float * x, block_nvfp4 * y, int sub) {
+    constexpr int half_sub = QK_NVFP4_SUB / 2;
+    float amax = 0.0f;
+#pragma unroll
+    for (int j = 0; j < QK_NVFP4_SUB; ++j) {
+        amax = fmaxf(amax, fabsf(x[j]));
+    }
+    const uint8_t scale = ggml_fp32_to_ue4m3(amax / 6.0f);
+    y->d[sub] = scale;
+    const float d = ggml_cuda_ue4m3_to_fp32(scale);
+#pragma unroll
+    for (int j = 0; j < half_sub; ++j) {
+        y->qs[sub*half_sub + j] = nvfp4_cache_code(x[j], d) | (nvfp4_cache_code(x[j + half_sub], d) << 4);
+    }
+}
+
 // Wrapper functions for cpy.cu compatibility
 static __device__ void cpy_blck_f32_q4_0(const char * cxi, char * cdsti) {
     quantize_f32_q4_0_block((const float *)cxi, (block_q4_0 *)cdsti);
@@ -209,6 +233,13 @@ static __device__ void cpy_blck_f32_q8_0(const char * cxi, char * cdsti) {
 
 static __device__ void cpy_blck_f32_iq4_nl(const char * cxi, char * cdsti) {
     quantize_f32_iq4_nl_block((const float *)cxi, (block_iq4_nl *)cdsti);
+}
+
+static __device__ void cpy_blck_f32_nvfp4(const char * cxi, char * cdsti) {
+#pragma unroll
+    for (int sub = 0; sub < QK_NVFP4 / QK_NVFP4_SUB; ++sub) {
+        quantize_nvfp4_subblock((const float *) cxi + sub*QK_NVFP4_SUB, (block_nvfp4 *) cdsti, sub);
+    }
 }
 
 template<typename src_t, typename dst_t>

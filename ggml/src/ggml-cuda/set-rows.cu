@@ -80,6 +80,92 @@ static __global__ void k_set_rows_quant(const src_t * __restrict__ src0,
     GGML_UNUSED(ne13);
 }
 
+// One thread writes the scale and eight payload bytes for one 16-element KV group.
+template <typename src_t, typename idx_t>
+static __global__ void k_set_rows_nvfp4(
+        const src_t * src0_ptr, const idx_t * src1_ptr, char * dst_ptr,
+        const int64_t ne_sub,
+        const int64_t s01, const int64_t s02, const int64_t s03,
+        const int64_t s10, const int64_t s11, const int64_t s12,
+        const int64_t s1,  const int64_t s2,  const int64_t s3,
+        const uint3 ne00_sub_fd, const uint3 ne01_fd, const uint3 ne02_fd,
+        const uint3 ne11_fd, const uint3 ne12_fd) {
+    ggml_cuda_pdl_lc();
+    const src_t * GGML_CUDA_RESTRICT src0 = src0_ptr;
+    const idx_t * GGML_CUDA_RESTRICT src1 = src1_ptr;
+    char        * GGML_CUDA_RESTRICT dst  = dst_ptr;
+
+    const int64_t i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x;
+    if (i >= ne_sub) {
+        return;
+    }
+
+    uint32_t tmp = (uint32_t) i;
+    uint2 div_mod;
+    div_mod = fast_div_modulo(tmp, ne00_sub_fd);
+    const int64_t i00_sub = div_mod.y;
+    tmp = div_mod.x;
+
+    div_mod = fast_div_modulo(tmp, ne01_fd);
+    const int64_t i01 = div_mod.y;
+    tmp = div_mod.x;
+
+    div_mod = fast_div_modulo(tmp, ne02_fd);
+    const int64_t i02 = div_mod.y;
+    const int64_t i03 = div_mod.x;
+
+    const int64_t i12 = fastmodulo((uint32_t) i03, ne12_fd);
+    const int64_t i11 = fastmodulo((uint32_t) i02, ne11_fd);
+    const int64_t i10 = i01;
+
+    ggml_cuda_pdl_sync();
+    const int64_t dst_row = *(src1 + i10*s10 + i11*s11 + i12*s12);
+
+    const src_t * src_sub = src0 + i01*s01 + i02*s02 + i03*s03 + i00_sub*QK_NVFP4_SUB;
+    block_nvfp4 * dst_block = (block_nvfp4 *) (dst + dst_row*s1 + i02*s2 + i03*s3) + (i00_sub >> 2);
+    const int sub = (int) (i00_sub & 3);
+    if constexpr (std::is_same_v<src_t, float>) {
+        quantize_nvfp4_subblock(src_sub, dst_block, sub);
+    } else {
+        float xb[QK_NVFP4_SUB];
+#pragma unroll
+        for (int j = 0; j < QK_NVFP4_SUB; ++j) {
+            xb[j] = ggml_cuda_cast<float>(src_sub[j]);
+        }
+        quantize_nvfp4_subblock(xb, dst_block, sub);
+    }
+}
+
+template <typename src_t, typename idx_t>
+static void set_rows_cuda_nvfp4(
+        const src_t * src0_d, const idx_t * src1_d, char * dst_d,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
+        const int64_t ne11, const int64_t ne12,
+        const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t nb10, const size_t nb11, const size_t nb12,
+        const size_t nb1, const size_t nb2, const size_t nb3,
+        cudaStream_t stream) {
+    GGML_ASSERT(ne00 % QK_NVFP4 == 0);
+    const int64_t ne00_sub = ne00 / QK_NVFP4_SUB;
+    const int64_t ne_sub   = ne00_sub * ne01 * ne02 * ne03;
+    if (ne_sub <= 0 || ne00 <= 0 || ne01 <= 0 || ne02 <= 0 || ne11 <= 0 || ne12 <= 0) {
+        return;
+    }
+    const int block_size = ne_sub > 4096 ? 128 : 32;
+    const int num_blocks = (int) ((ne_sub + block_size - 1) / block_size);
+    const ggml_cuda_kernel_launch_params launch_params(dim3(num_blocks), dim3(block_size), 0, stream);
+    ggml_cuda_kernel_launch(k_set_rows_nvfp4<src_t, idx_t>, launch_params,
+        src0_d, src1_d, dst_d, ne_sub,
+        (int64_t) (nb01/sizeof(src_t)), (int64_t) (nb02/sizeof(src_t)), (int64_t) (nb03/sizeof(src_t)),
+        (int64_t) (nb10/sizeof(idx_t)), (int64_t) (nb11/sizeof(idx_t)), (int64_t) (nb12/sizeof(idx_t)),
+        (int64_t) nb1, (int64_t) nb2, (int64_t) nb3,
+        init_fastdiv_values((uint32_t) ne00_sub),
+        init_fastdiv_values((uint32_t) ne01),
+        init_fastdiv_values((uint32_t) ne02),
+        init_fastdiv_values((uint32_t) ne11),
+        init_fastdiv_values((uint32_t) ne12));
+}
+
 // Template dispatch function for quantized set_rows
 template<typename src_t, typename idx_t, typename block_type, int qk, void (*quantize_func)(const float*, block_type*)>
 static void set_rows_cuda_quant(
@@ -332,6 +418,16 @@ static void set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * s
             src0_d, src1_d, (block_iq4_nl*)dst->data,
             ne00, ne01, ne02, ne03,
             ne10, ne11, ne12, ne13,
+            nb01, nb02, nb03,
+            nb10, nb11, nb12,
+            nb1, nb2, nb3,
+            stream
+        );
+    } else if (dst->type == GGML_TYPE_NVFP4) {
+        set_rows_cuda_nvfp4<src_t, idx_t>(
+            src0_d, src1_d, (char *) dst->data,
+            ne00, ne01, ne02, ne03,
+            ne11, ne12,
             nb01, nb02, nb03,
             nb10, nb11, nb12,
             nb1, nb2, nb3,

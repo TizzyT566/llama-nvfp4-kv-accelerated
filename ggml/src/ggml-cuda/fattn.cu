@@ -528,6 +528,7 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     FATTN_VEC_CASES_ALL_D(Q8_0, F16)
     FATTN_VEC_CASES_ALL_D(BF16, F16)
     FATTN_VEC_CASES_ALL_D(F8_E4M3, F16)
+    FATTN_VEC_CASES_ALL_D(NVFP4, F16)
 
     FATTN_VEC_CASES_ALL_D(F16,  Q4_0)
     FATTN_VEC_CASES_ALL_D(Q4_0, Q4_0)
@@ -537,6 +538,7 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     FATTN_VEC_CASES_ALL_D(Q8_0, Q4_0)
     FATTN_VEC_CASES_ALL_D(BF16, Q4_0)
     FATTN_VEC_CASES_ALL_D(F8_E4M3, Q4_0)
+    FATTN_VEC_CASES_ALL_D(NVFP4, Q4_0)
 
     FATTN_VEC_CASES_ALL_D(F16,  Q4_1)
     FATTN_VEC_CASES_ALL_D(Q4_0, Q4_1)
@@ -546,6 +548,7 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     FATTN_VEC_CASES_ALL_D(Q8_0, Q4_1)
     FATTN_VEC_CASES_ALL_D(BF16, Q4_1)
     FATTN_VEC_CASES_ALL_D(F8_E4M3, Q4_1)
+    FATTN_VEC_CASES_ALL_D(NVFP4, Q4_1)
 
     FATTN_VEC_CASES_ALL_D(F16,  Q5_0)
     FATTN_VEC_CASES_ALL_D(Q4_0, Q5_0)
@@ -555,6 +558,7 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     FATTN_VEC_CASES_ALL_D(Q8_0, Q5_0)
     FATTN_VEC_CASES_ALL_D(BF16, Q5_0)
     FATTN_VEC_CASES_ALL_D(F8_E4M3, Q5_0)
+    FATTN_VEC_CASES_ALL_D(NVFP4, Q5_0)
 
     FATTN_VEC_CASES_ALL_D(F16,  Q5_1)
     FATTN_VEC_CASES_ALL_D(Q4_0, Q5_1)
@@ -564,6 +568,7 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     FATTN_VEC_CASES_ALL_D(Q8_0, Q5_1)
     FATTN_VEC_CASES_ALL_D(BF16, Q5_1)
     FATTN_VEC_CASES_ALL_D(F8_E4M3, Q5_1)
+    FATTN_VEC_CASES_ALL_D(NVFP4, Q5_1)
 
     FATTN_VEC_CASES_ALL_D(F16,  Q8_0)
     FATTN_VEC_CASES_ALL_D(Q4_0, Q8_0)
@@ -573,6 +578,7 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     FATTN_VEC_CASES_ALL_D(Q8_0, Q8_0)
     FATTN_VEC_CASES_ALL_D(BF16, Q8_0)
     FATTN_VEC_CASES_ALL_D(F8_E4M3, Q8_0)
+    FATTN_VEC_CASES_ALL_D(NVFP4, Q8_0)
 
     FATTN_VEC_CASES_ALL_D(F16,  BF16)
     FATTN_VEC_CASES_ALL_D(Q4_0, BF16)
@@ -582,6 +588,7 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     FATTN_VEC_CASES_ALL_D(Q8_0, BF16)
     FATTN_VEC_CASES_ALL_D(BF16, BF16)
     FATTN_VEC_CASES_ALL_D(F8_E4M3, BF16)
+    FATTN_VEC_CASES_ALL_D(NVFP4, BF16)
 
     FATTN_VEC_CASES_ALL_D(F16, F8_E4M3)
     FATTN_VEC_CASES_ALL_D(Q4_0, F8_E4M3)
@@ -591,6 +598,17 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     FATTN_VEC_CASES_ALL_D(Q8_0, F8_E4M3)
     FATTN_VEC_CASES_ALL_D(BF16, F8_E4M3)
     FATTN_VEC_CASES_ALL_D(F8_E4M3, F8_E4M3)
+    FATTN_VEC_CASES_ALL_D(NVFP4, F8_E4M3)
+
+    FATTN_VEC_CASES_ALL_D(F16, NVFP4)
+    FATTN_VEC_CASES_ALL_D(Q4_0, NVFP4)
+    FATTN_VEC_CASES_ALL_D(Q4_1, NVFP4)
+    FATTN_VEC_CASES_ALL_D(Q5_0, NVFP4)
+    FATTN_VEC_CASES_ALL_D(Q5_1, NVFP4)
+    FATTN_VEC_CASES_ALL_D(Q8_0, NVFP4)
+    FATTN_VEC_CASES_ALL_D(BF16, NVFP4)
+    FATTN_VEC_CASES_ALL_D(F8_E4M3, NVFP4)
+    FATTN_VEC_CASES_ALL_D(NVFP4, NVFP4)
 
     return nullptr;
 }
@@ -621,6 +639,7 @@ enum best_fattn_kernel {
     BEST_FATTN_KERNEL_TILE    = 200,
     BEST_FATTN_KERNEL_VEC     = 100,
     BEST_FATTN_KERNEL_MMA_F16 = 400,
+    BEST_FATTN_KERNEL_NVFP4   = 500,
 };
 
 // K/V types for which there is a vector kernel template instance, other kernels convert these to f16:
@@ -635,6 +654,7 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_F8_E4M3:
+        case GGML_TYPE_NVFP4:
             return true;
         default:
             return false;
@@ -738,10 +758,20 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
+    if (GGML_CUDA_FA_NVFP4_NVFP4 && K->type == GGML_TYPE_NVFP4 && V->type == GGML_TYPE_NVFP4 &&
+            ggml_cuda_flash_attn_ext_nvfp4_supported(device, dst)) {
+        return BEST_FATTN_KERNEL_NVFP4;
+    }
+
+    float logit_softcap;
+    memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+    const bool has_nvfp4 = K->type == GGML_TYPE_NVFP4 || V->type == GGML_TYPE_NVFP4;
+    if (has_nvfp4 && logit_softcap != 0.0f && Q->ne[0] != 128 && Q->ne[0] != 256 && Q->ne[0] != 512) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
     // the tile and vec kernels implement the indexed bias, the mma kernel does not
     if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
-        float logit_softcap;
-        memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
         if (Q->ne[0] != 128 && !(Q->ne[0] == 64 && logit_softcap == 0.0f)) {
             return BEST_FATTN_KERNEL_NONE;
         }
@@ -758,8 +788,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             return BEST_FATTN_KERNEL_NONE;
         }
         // the logit softcap kernels are compiled for these head sizes only
-        float logit_softcap;
-        memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
         if (logit_softcap != 0.0f && Q->ne[0] != 128 && Q->ne[0] != 256) {
             return BEST_FATTN_KERNEL_NONE;
         }
@@ -770,14 +798,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
             return BEST_FATTN_KERNEL_NONE;
         }
-        float logit_softcap = 0.0f;
-        memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
-
         // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
         // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
         const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 &&
             (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
-            Q->ne[1] == 1 && logit_softcap == 0.0f && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
+            (Q->ne[1] == 1 || has_nvfp4) && logit_softcap == 0.0f && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
         if (vec_rows) {
             return BEST_FATTN_KERNEL_VEC;
         }
@@ -787,6 +812,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
     const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
+
+    // Keep NVFP4 K/V packed through both prefill and decode when this pair has a vector kernel.
+    if (has_nvfp4 && can_use_vector_kernel && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type)) {
+        return BEST_FATTN_KERNEL_VEC;
+    }
 
     // If Turing tensor cores are available, use them:
     if (turing_mma_available(cc)) {
@@ -912,6 +942,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
             need_f16_V = V->type == GGML_TYPE_F32 || f16_fallback;
         } break;
+        case BEST_FATTN_KERNEL_NVFP4:
         case BEST_FATTN_KERNEL_NONE:
             break;
     }
@@ -935,6 +966,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
+            break;
+        case BEST_FATTN_KERNEL_NVFP4:
+            ggml_cuda_flash_attn_ext_nvfp4(ctx, dst);
             break;
     }
 }

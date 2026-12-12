@@ -570,6 +570,9 @@ static inline float ggml_ue4m3_to_fp32(uint8_t x) {
     return raw * 0.5f;
 }
 
+#if defined(__CUDACC__) || defined(__HIPCC__) || defined(__MUSACC__)
+__host__ __device__
+#endif
 static inline uint8_t ggml_fp32_to_ue4m3(float x) {
     // TODO: use ties-to-even rounding, allow subnormal carry, and preserve finite values with exponent field 15.
     if (!(x > 0.0f)) {

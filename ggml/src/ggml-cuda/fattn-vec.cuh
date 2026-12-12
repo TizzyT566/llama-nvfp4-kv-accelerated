@@ -75,9 +75,9 @@ static __global__ void flash_attn_ext_vec(
 
 #ifdef GGML_USE_HIP
 #ifdef RDNA
-    constexpr int nthreads_KQ_q = bias_indexed && type_K == GGML_TYPE_F8_E4M3 ? 16 : 2;
+    constexpr int nthreads_KQ_q = bias_indexed && (type_K == GGML_TYPE_F8_E4M3 || type_K == GGML_TYPE_NVFP4) ? 16 : 2;
 #else
-    constexpr int nthreads_KQ_q = type_K == GGML_TYPE_F8_E4M3 && D == 256 && ncols == 2 ? 16 : 4;
+    constexpr int nthreads_KQ_q = (type_K == GGML_TYPE_F8_E4M3 || type_K == GGML_TYPE_NVFP4) && D == 256 && ncols == 2 ? 16 : 4;
 #endif // RDNA
     constexpr int nthreads_V_q  = (D/4 < 32 ? D/4 : 32);
 #else
@@ -96,7 +96,7 @@ static __global__ void flash_attn_ext_vec(
     constexpr int V_cols_per_iter   = WARP_SIZE / nthreads_V;
 
     constexpr vec_dot_KQ_t vec_dot_KQ = get_vec_dot_KQ<type_K, D, nthreads_KQ>();
-    constexpr bool Q_q8_1 = type_K != GGML_TYPE_F16 && type_K != GGML_TYPE_BF16 && type_K != GGML_TYPE_F8_E4M3;
+    constexpr bool Q_q8_1 = type_K != GGML_TYPE_F16 && type_K != GGML_TYPE_BF16 && type_K != GGML_TYPE_F8_E4M3 && type_K != GGML_TYPE_NVFP4;
 #ifdef V_DOT2_F32_F16_AVAILABLE
     constexpr dequantize_V_t dequantize_V = get_dequantize_V<type_V, half,  V_rows_per_thread>();
 #else
@@ -204,7 +204,7 @@ static __global__ void flash_attn_ext_vec(
         }
 
         __syncthreads();
-    } else if constexpr (type_K == GGML_TYPE_F8_E4M3) {
+    } else if constexpr (type_K == GGML_TYPE_F8_E4M3 || type_K == GGML_TYPE_NVFP4) {
 #pragma unroll
         for (int j = 0; j < ncols; ++j) {
             const float * Q_j = (const float *) (Q + j*s01);
@@ -213,7 +213,11 @@ static __global__ void flash_attn_ext_vec(
                 const int i = i0 + (threadIdx.x % nthreads_KQ)*4;
                 float4 tmp = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 if (ncols == 1 || ic0 + j < int(ne01.z)) {
-                    ggml_cuda_memcpy_1<sizeof(tmp)>(&tmp, Q_j + i);
+                    if (type_K == GGML_TYPE_NVFP4 && (uintptr_t) (Q_j + i) % sizeof(tmp) != 0) {
+                        memcpy(&tmp, Q_j + i, sizeof(tmp));
+                    } else {
+                        ggml_cuda_memcpy_1<sizeof(tmp)>(&tmp, Q_j + i);
+                    }
                 }
 #ifdef V_DOT2_F32_F16_AVAILABLE
                 const half2 scale_h2 = make_half2(scale, scale);
@@ -307,7 +311,7 @@ static __global__ void flash_attn_ext_vec(
 
                 if constexpr (!bias_indexed) {
                     if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
-                        sum += slope*__half2float(maskh[j*ne11 + i_KQ]);
+                        sum += slope*__half2float(maskh[j*s31 + i_KQ]);
                     }
 
                     KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
@@ -323,7 +327,7 @@ static __global__ void flash_attn_ext_vec(
         for (int j = 0; j < ncols; ++j) {
             if constexpr (bias_indexed) {
                 const int k = k_VKQ_0 + tid;
-                const float m = head_bias.add(__half2float(maskh[j*ne11 + tid]), ic0 + j, k);
+                const float m = head_bias.add(__half2float(maskh[j*s31 + tid]), ic0 + j, k);
                 KQ_reg[j] += slope*m;
                 KQ_max_new[j] = fmaxf(KQ_max[j], KQ_reg[j] + FATTN_KQ_MAX_OFFSET);
             }
@@ -599,10 +603,10 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
     float logit_softcap;
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
-    // the kv_rows variant exists for one query per sequence without softcap
-    GGML_ASSERT(!dst->src[5] || (Q->ne[1] == 1 && logit_softcap == 0.0f));
+    // The row-list kernel reads one query per block. A sequence may share its row list across several queries.
+    GGML_ASSERT(!dst->src[5] || logit_softcap == 0.0f);
 
-    if (Q->ne[1] == 1) {
+    if (Q->ne[1] == 1 || dst->src[5]) {
         constexpr int cols_per_block = 1;
         if (logit_softcap == 0.0f) {
             constexpr bool use_logit_softcap = false;
@@ -637,6 +641,7 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
     extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_Q8_0); \
     extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_BF16); \
     extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_F8_E4M3); \
+    extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_NVFP4); \
 
 EXTERN_DECL_FATTN_VEC_CASES( 64, GGML_TYPE_F16)
 EXTERN_DECL_FATTN_VEC_CASES( 64, GGML_TYPE_Q4_0)
@@ -646,6 +651,7 @@ EXTERN_DECL_FATTN_VEC_CASES( 64, GGML_TYPE_Q5_1)
 EXTERN_DECL_FATTN_VEC_CASES( 64, GGML_TYPE_Q8_0)
 EXTERN_DECL_FATTN_VEC_CASES( 64, GGML_TYPE_BF16)
 EXTERN_DECL_FATTN_VEC_CASES( 64, GGML_TYPE_F8_E4M3)
+EXTERN_DECL_FATTN_VEC_CASES( 64, GGML_TYPE_NVFP4)
 
 EXTERN_DECL_FATTN_VEC_CASES(128, GGML_TYPE_F16)
 EXTERN_DECL_FATTN_VEC_CASES(128, GGML_TYPE_Q4_0)
@@ -655,6 +661,7 @@ EXTERN_DECL_FATTN_VEC_CASES(128, GGML_TYPE_Q5_1)
 EXTERN_DECL_FATTN_VEC_CASES(128, GGML_TYPE_Q8_0)
 EXTERN_DECL_FATTN_VEC_CASES(128, GGML_TYPE_BF16)
 EXTERN_DECL_FATTN_VEC_CASES(128, GGML_TYPE_F8_E4M3)
+EXTERN_DECL_FATTN_VEC_CASES(128, GGML_TYPE_NVFP4)
 
 EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_F16)
 EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_Q4_0)
@@ -664,3 +671,4 @@ EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_Q5_1)
 EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_Q8_0)
 EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_BF16)
 EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_F8_E4M3)
+EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_NVFP4)

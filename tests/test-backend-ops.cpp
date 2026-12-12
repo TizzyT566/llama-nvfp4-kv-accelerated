@@ -2884,6 +2884,32 @@ struct test_set_rows : public test_case {
     }
 };
 
+struct test_set_rows_nvfp4 : public test_set_rows {
+    using test_set_rows::test_set_rows;
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_set_rows::initialize_tensors(ctx);
+        ggml_tensor * src = ggml_get_tensor(ctx, "src");
+        // Include exact E2M1 midpoints with both signs and different UE4M3 scales across groups.
+        const std::array<float, 16> values = {0, 0.25f, 0.75f, 1.25f, 1.75f, 2.5f, 3.5f, 5,
+                                             -6, -5, -3.5f, -2.5f, -1.75f, -1.25f, -0.75f, -0.25f};
+        const std::array<float, 5> scales = {0, 0.0625f, 0.25f, 1, 2};
+        std::vector<float> data(ggml_nelements(src));
+        for (size_t i = 0; i < data.size(); ++i) {
+            const size_t row = i / src->ne[0];
+            data[i] = values[(i + row) % values.size()] * scales[(i / 16) % scales.size()];
+        }
+        if (src->type == GGML_TYPE_F32) {
+            ggml_backend_tensor_set(src, data.data(), 0, ggml_nbytes(src));
+        } else {
+            GGML_ASSERT(src->type == GGML_TYPE_BF16);
+            std::vector<ggml_bf16_t> bf16(data.size());
+            ggml_fp32_to_bf16_row(data.data(), bf16.data(), data.size());
+            ggml_backend_tensor_set(src, bf16.data(), 0, ggml_nbytes(src));
+        }
+    }
+};
+
 // GGML_OP_ROPE + GGML_OP_VIEW + GGML_OP_SET_ROWS
 struct test_rope_set_rows : public test_case {
     const ggml_type type;
@@ -11123,6 +11149,44 @@ struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     }
 };
 
+struct test_flash_attn_ext_nvfp4 : public test_flash_attn_ext {
+    using test_flash_attn_ext::test_flash_attn_ext;
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+
+        if (mask) {
+            ggml_tensor * m = ggml_get_tensor(ctx, "m");
+            std::vector<ggml_fp16_t> bias(ggml_nelements(m));
+            ggml_backend_tensor_get(m, bias.data(), 0, ggml_nbytes(m));
+            for (int64_t row = 0; row < ggml_nrows(m); ++row) {
+                // Some splits see only masked keys. Keep a different tail for each query.
+                const int64_t half = (kv + 1) / 2;
+                const int64_t visible = half + row % half;
+                std::fill_n(bias.begin() + row * kv + visible, kv - visible, ggml_fp32_to_fp16(-INFINITY));
+            }
+            ggml_backend_tensor_set(m, bias.data(), 0, ggml_nbytes(m));
+        }
+
+        // Give each 16-element group its own range so using a neighboring group's scale is visible.
+        std::mt19937 gen(42);
+        std::uniform_real_distribution<float> value(-1.0f, 1.0f);
+        const std::array<float, 5> ranges = {0.0f, 0.0625f, 0.5f, 1.0f, 2.0f};
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_NVFP4 || t->view_src) {
+                continue;
+            }
+            std::vector<float> data(ggml_nelements(t));
+            for (size_t i = 0; i < data.size(); ++i) {
+                data[i] = value(gen) * ranges[(i / 16) % ranges.size()];
+            }
+            std::vector<uint8_t> packed(ggml_nbytes(t));
+            ggml_get_type_traits(t->type)->from_float_ref(data.data(), packed.data(), data.size());
+            ggml_backend_tensor_set(t, packed.data(), 0, packed.size());
+        }
+    }
+};
+
 // mask with 2 heads and 2 batches, broadcast over the Q heads and batches
 struct test_flash_attn_ext_mask_bcast : public test_flash_attn_ext {
     using test_flash_attn_ext::test_flash_attn_ext;
@@ -13267,6 +13331,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I32, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_I64, { 512, 256, 1, 1 }, { 1, 1 }, 128, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_I32, { 256, 5, 1, 3 }, { 1, 1, }, 1, false));
+    for (ggml_type src_type : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+        test_cases.emplace_back(new test_set_rows_nvfp4(src_type, GGML_TYPE_NVFP4, GGML_TYPE_I32, { 192, 11, 2, 2 }, { 2, 1 }, 6, true));
+    }
     for (ggml_type src_type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         for (ggml_type type : all_types) {
             for (int b : {1, 7}) {
@@ -16147,6 +16214,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(320, 256, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
 
+    // NVFP4 KV: single-token decode, partial query tiles, and multiple context splits.
+    for (int hs : {64, 128, 256}) {
+        for (int nb : {1, 3}) {
+            test_cases.emplace_back(new test_flash_attn_ext_nvfp4(hs, hs, 2, {8, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, {0, 2, 1, 3}));
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_nvfp4(128, 128, 1, {8, 1}, 8192, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4));
+    for (int kv : {256, 4096, 8192}) {
+        test_cases.emplace_back(new test_flash_attn_ext_nvfp4(256, 256, 2, {8, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_nvfp4(128, 128, 2, {2, 2}, 256, 5, true, true, 8, 10, GGML_PREC_F32, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4));
+    // One tile needs no split reduction. Two query groups share each KV head.
+    test_cases.emplace_back(new test_flash_attn_ext_nvfp4(64, 64, 2, {16, 2}, 16, 3, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4));
+    // An unpadded context takes the strided conversion fallback.
+    test_cases.emplace_back(new test_flash_attn_ext_nvfp4(128, 128, 2, {2, 1}, 257, 3, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4));
+
     // q8_0 KV cases: decode and prompt batches, KV pad, permuted KV, feature flags, and long context
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1},   113,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1},  1024,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
@@ -16186,6 +16269,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 4, true, false, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
 
     // flash attention over a list of K/V rows per slice (unified KV cache)
+    for (int nb : {1, 8}) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 1000, 512, nb, 3, GGML_TYPE_NVFP4, true));
+    }
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 257, 3, 2, GGML_TYPE_F16, true));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(64, 2, 1, 1000, 257, 256, 2, GGML_TYPE_F16, true));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 256, 8, 2, GGML_TYPE_BF16));
@@ -17371,6 +17457,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
     for (int64_t nq : {512, 1024}) {
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 4096, nq, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
+    }
+
+    // Compare NVFP4 and F16 caches at the same GQA8 prompt and decode shapes.
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_NVFP4}) {
+        for (auto [kv, nq] : {std::pair{512, 32}, std::pair{256, 1}, std::pair{512, 1}, std::pair{2048, 1}, std::pair{4096, 1}, std::pair{8192, 1}}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nq, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 2, 1, 3}, false));
+        }
     }
 
     // q8_0 KV cases with long context (decode and prompt)
