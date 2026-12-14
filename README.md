@@ -1,4 +1,4 @@
-# llama.cpp • NVFP4 FlashAttention for RTX 50 series
+# llama.cpp • NVFP4 FlashAttention and CUDA Lightning Indexer for RTX 50 series
 
 This fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) keeps keys and values packed in NVFP4 and uses Blackwell FP4 Tensor Cores for the query–key product on supported attention shapes. **The cache format is independent of the model weights.** You can use it with an IQ4_NL GGUF or a model that already has NVFP4 weights.
 
@@ -6,7 +6,7 @@ This fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) keeps keys and v
 
 On an RTX 5090, the NVFP4 kernel reduced attention latency by 20% in the tested prefill case and 10% at 8K decode. FP16 was faster at 512 and 4,096 tokens. [See all measurements](#benchmarks) before choosing a cache format.
 
-[Quick start](#quick-start) · [How it works](#how-it-works) · [Tests](#tests) · [Benchmarks](#benchmarks) · [Troubleshooting](#troubleshooting)
+[Quick start](#quick-start) · [How it works](#how-it-works) · [CUDA Lightning Indexer](#cuda-lightning-indexer) · [Tests](#tests) · [Benchmarks](#benchmarks) · [Troubleshooting](#troubleshooting)
 
 ## Quick start
 
@@ -56,17 +56,25 @@ The native path requires matching 64, 128 or 256 channel heads, a multiple of ei
 
 On the RTX 5090, CUDA traces confirmed the native kernel during Qwen4 generation. Disassembly of the SM 120a build showed `OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X` for the query–key product and `HMMA.16816.F32` for the value product.
 
+### CUDA Lightning Indexer
+
+[DeepSeek V4.1](src/models/deepseek41.cpp) uses `LIGHTNING_INDEXER` to score compressed cache rows before selecting the top rows for sparse attention. The [CUDA indexer](ggml/src/ggml-cuda/lightning-indexer.cu) reads packed NVFP4 keys directly from those rows, including keys that start after 512 values. This keeps scoring on the GPU without unpacking the entire cache into a separate buffer.
+
+Use the same `-fa on -ctk nvfp4 -ctv nvfp4` flags and leave sparse attention enabled (the default). The fused indexer runs when compressed rows are visible and the mask is FP16. CUDA supports 128 channels per index head with 4, 16, 32 or 64 heads. The indexer unpacks keys inside the kernel to FP16 for matrix operations or FP32 for the vector and tiled paths.
+
 ## Tests
 
-The Windows Release build passed **45 supported CUDA backend cases** on the RTX 5090. The [test definitions](tests/test-backend-ops.cpp) cover packed cache reads and writes, per-group scales, masked keys, partial query tiles, sparse rows, split reductions and an unpadded fallback.
+The Windows Release build passed **56 supported CUDA backend cases** on the RTX 5090. The [test definitions](tests/test-backend-ops.cpp) cover packed cache reads and writes, per-group scales, masked keys, partial query tiles, sparse rows, split reductions and an unpadded fallback. The 11 indexer cases cover all four head counts and include three tests with 4,097 strided keys and 1, 32 or 128 query tokens.
 
 | Test group | Result |
 | --- | ---: |
 | `FLASH_ATTN_EXT` | 15/15 |
+| `LIGHTNING_INDEXER` | 11/11 |
 | `SET_ROWS`, `GET_ROWS`, `CPY` | 30/30 |
 
 ```powershell
 .\build-rtx50\bin\test-backend-ops.exe test -b CUDA0 -o FLASH_ATTN_EXT -p nvfp4
+.\build-rtx50\bin\test-backend-ops.exe test -b CUDA0 -o LIGHTNING_INDEXER -p 'type_K=nvfp4'
 .\build-rtx50\bin\test-backend-ops.exe test -b CUDA0 -o "SET_ROWS,GET_ROWS,CPY" -p nvfp4
 ```
 
