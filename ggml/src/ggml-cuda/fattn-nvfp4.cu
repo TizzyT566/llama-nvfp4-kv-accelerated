@@ -1,5 +1,6 @@
 #include "fattn-common.cuh"
 #include "fattn.cuh"
+#include "vecdotq.cuh"
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080 && defined(FLASH_ATTN_AVAILABLE)
 #define GGML_CUDA_FATTN_NVFP4_MMA
@@ -410,8 +411,8 @@ static void launch_nvfp4_mma(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
         combine_nvfp4_splits<D><<<rows*(D/32), 256, 0, stream>>>(parts.ptr, stats.ptr, (float *) dst->data, splits);
         CUDA_CHECK(cudaGetLastError());
     } else if (splits > 1) {
-        flash_attn_combine_results<D><<<dim3(nq, nh, ns), D, splits*sizeof(float2), stream>>>(
-            parts.ptr, stats.ptr, (float *) dst->data, splits);
+        const ggml_cuda_kernel_launch_params params(dim3(nq, nh, ns), dim3(D), splits*sizeof(float2), stream);
+        launch_fattn_combine_results<D>(params, parts.ptr, stats.ptr, (float *) dst->data, splits);
         CUDA_CHECK(cudaGetLastError());
     }
 }

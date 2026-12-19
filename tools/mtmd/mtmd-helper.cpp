@@ -20,7 +20,6 @@
 #include <cmath>
 #include <numeric>
 #include <cinttypes>
-#include <climits>
 #include <vector>
 
 //#define MTMD_AUDIO_DEBUG
@@ -37,8 +36,7 @@
 #define MA_API static
 #include "miniaudio/miniaudio.h"
 
-#define STB_IMAGE_IMPLEMENTATION
-#include "stb/stb_image.h"
+#include "wuffs/wuffs-image.h"
 
 #ifdef MTMD_INTERNAL_HEADER
 #error "mtmd-helper is a public library outside of mtmd. it must not include internal headers"
@@ -524,7 +522,6 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
                                                                mtmd_helper_init_opt opt) {
     // calculate the hash if needed
     std::string id;
-    mtmd_bitmap * result = nullptr;
 
     if (!placeholder) {
         // use sha256 to prevent cache poisoning
@@ -546,27 +543,24 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
         if (opt.audio_resample_sinc && !id.empty()) {
             id += "-sinc";
         }
-        result = mtmd_bitmap_init_from_audio(pcmf32.size(), placeholder ? nullptr : pcmf32.data());
+        auto * result = mtmd_bitmap_init_from_audio(pcmf32.size(), placeholder ? nullptr : pcmf32.data());
         mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
         return {result, nullptr};
     }
 
     // otherwise, we assume it's an image
-    if (!result) {
-        int nx, ny, nc;
-        auto * data = stbi_load_from_memory(buf, len, &nx, &ny, &nc, 3);
-        if (data) {
-            result = mtmd_bitmap_init(nx, ny, placeholder ? nullptr : data);
-            mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
-            stbi_image_free(data);
-            return {result, nullptr};
-        }
-        // otherwise, fallthrough to video decoding (if supported)
+    int nx, ny;
+    auto * data = wuffs_image_load_rgb_from_memory(buf, len, &nx, &ny);
+    if (data) {
+        auto * result = mtmd_bitmap_init(nx, ny, placeholder ? nullptr : data);
+        mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
+        wuffs_image_free(data);
+        return {result, nullptr};
     }
 
-    // stb_image does not support webp; decode it with the video decoder as a single frame
-    if (!result && is_webp_file(buf, len)) {
-        result = decode_still_image(fname, buf, len, placeholder, opt.video_params);
+    // Wuffs is built without webp; decode it with the video decoder as a single frame
+    if (is_webp_file(buf, len)) {
+        auto * result = decode_still_image(fname, buf, len, placeholder, opt.video_params);
         if (!result) {
             LOG_ERR("%s: failed to decode webp buffer\n", __func__);
             return {nullptr, nullptr};
@@ -576,29 +570,24 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
     }
 
     // last try: load as video
-    if (!result) {
-        auto video_ctx = video_init(ctx, fname, buf, len, opt.video_params);
-        if (!video_ctx) {
-            LOG_ERR("%s: failed to decode buffer as either image/audio/video\n", __func__);
-            return {nullptr, nullptr};
-        }
-        mtmd_helper_video_set_id(video_ctx, id); // propagate the hash to the frames
-        result = mtmd_bitmap_init_lazy(ctx,
-            id.empty() ? nullptr : id.c_str(),
-            video_ctx,
-            [](size_t, void * user_data, mtmd_bitmap ** out_bitmap, char ** out_text) -> int {
-                auto * vctx = static_cast<mtmd_helper_video *>(user_data);
-                char * text = nullptr;
-                int ret = mtmd_helper_video_read_next(vctx, out_bitmap, &text);
-                *out_text = text; // heap-allocated by read_next; freed automatically by mtmd
-                return ret;
-            });
-        mtmd_bitmap_set_is_video(result, true);
-        return {result, video_ctx};
+    auto video_ctx = video_init(ctx, fname, buf, len, opt.video_params);
+    if (!video_ctx) {
+        LOG_ERR("%s: failed to decode buffer as either image/audio/video\n", __func__);
+        return {nullptr, nullptr};
     }
-
-    // should not reach here
-    return {nullptr, nullptr};
+    mtmd_helper_video_set_id(video_ctx, id); // propagate the hash to the frames
+    auto * result = mtmd_bitmap_init_lazy(ctx,
+        id.empty() ? nullptr : id.c_str(),
+        video_ctx,
+        [](size_t, void * user_data, mtmd_bitmap ** out_bitmap, char ** out_text) -> int {
+            auto * vctx = static_cast<mtmd_helper_video *>(user_data);
+            char * text = nullptr;
+            int ret = mtmd_helper_video_read_next(vctx, out_bitmap, &text);
+            *out_text = text; // heap-allocated by read_next; freed automatically by mtmd
+            return ret;
+        });
+    mtmd_bitmap_set_is_video(result, true);
+    return {result, video_ctx};
 }
 
 mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(const mtmd_context * ctx, const unsigned char * buf, size_t len, bool placeholder,
@@ -671,7 +660,8 @@ mtmd_helper_video_seq::~mtmd_helper_video_seq() {
 }
 
 int32_t mtmd_helper_video_seq::ts_per_n_frames() const {
-    return tmpl == MTMD_VIDEO_TEMPLATE_LFM3 || tmpl == MTMD_VIDEO_TEMPLATE_LFM3_OMNI || tmpl == MTMD_VIDEO_TEMPLATE_QWEN3VL ? 2 : 0;
+    return tmpl == MTMD_VIDEO_TEMPLATE_LFM3 || tmpl == MTMD_VIDEO_TEMPLATE_LFM3_OMNI
+        || tmpl == MTMD_VIDEO_TEMPLATE_QWEN3VL || tmpl == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER ? 2 : 0;
 }
 
 void mtmd_helper_video_seq::configure(const mtmd_video_config & cfg, const mtmd_helper_video_stream_info & src, float fps_target_arg) {
@@ -692,11 +682,22 @@ void mtmd_helper_video_seq::configure(const mtmd_video_config & cfg, const mtmd_
         target_frames = n;
         fps_target    = (float) n / duration;
 
-        // same frames as the reference processors: round(linspace(0, n_frames - 1, n))
-        const double step = n > 1 ? (double) (src.n_frames - 1) / (n - 1) : 0.0;
+        const int32_t last = n > 1 && src.n_frames > 1 ? src.n_frames - 1 : 0;
         frame_indices.resize(n);
-        for (int32_t i = 0; i < n; i++) {
-            frame_indices[i] = (int32_t) std::nearbyint(i * step);
+        if (tmpl == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER) {
+            // torch.linspace(...).long() computes each half from the nearest endpoint in float32.
+            const float step = n > 1 ? (float) last / (n - 1) : 0.0f;
+            for (int32_t i = 0; i < n - 1; i++) {
+                frame_indices[i] = i < n / 2 ? (int32_t) (i * step)
+                                             : (int32_t) std::fma(-step, (float) (n - 1 - i), (float) last);
+            }
+            frame_indices.back() = last;
+        } else {
+            // Qwen3VL and LFM3 round to the nearest integer.
+            const double step = n > 1 ? (double) last / (n - 1) : 0.0;
+            for (int32_t i = 0; i < n; i++) {
+                frame_indices[i] = (int32_t) std::nearbyint(i * step);
+            }
         }
         src_fps      = src.fps;
         n_src_frames = src.n_frames;
@@ -865,14 +866,25 @@ int32_t mtmd_helper_video_seq::read_next(mtmd_bitmap ** out_bitmap, char ** out_
         }
         if (idx % ts_per_n_frames == 0) {
             char ts_buf[64];
-            double ts_s = ((double)idx + 0.5*(double)(ts_per_n_frames - 1)) / info.fps;
-            if (!frame_indices.empty()) {
-                // stamp from the source frames; a short last group repeats its last frame
-                const size_t first = idx;
-                const size_t last  = std::min(first + ts_per_n_frames - 1, frame_indices.size() - 1);
-                ts_s = (frame_indices[first] / src_fps + frame_indices[last] / src_fps) / 2.0;
+            if (tmpl == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER) {
+                const double ts_s = !frame_indices.empty()
+                                  ? (double) frame_indices[idx] / src_fps
+                                  : (double) idx / info.fps;
+                if (idx == 0) {
+                    snprintf(ts_buf, sizeof(ts_buf), "Time: %.1fs", ts_s);
+                } else {
+                    snprintf(ts_buf, sizeof(ts_buf), "<|vid_frame_separator|>Time: %.1fs", ts_s);
+                }
+            } else {
+                double ts_s = ((double)idx + 0.5*(double)(ts_per_n_frames - 1)) / info.fps;
+                if (!frame_indices.empty()) {
+                    // stamp from the source frames; a short last group repeats its last frame
+                    const size_t first = idx;
+                    const size_t last  = std::min(first + ts_per_n_frames - 1, frame_indices.size() - 1);
+                    ts_s = (frame_indices[first] / src_fps + frame_indices[last] / src_fps) / 2.0;
+                }
+                snprintf(ts_buf, sizeof(ts_buf), "<%.1f seconds>", ts_s);
             }
-            snprintf(ts_buf, sizeof(ts_buf), "<%.1f seconds>", ts_s);
             pending_frame = frame;
             *out_text = mtmd_strdup(ts_buf);
             return *out_text ? 0 : -2;
@@ -992,6 +1004,10 @@ static mtmd_helper_video * video_init(const mtmd_context * mctx, const char * pa
         return nullptr;
     }
 
+    if (src.n_frames <= 0 && src.duration > 0.0f && src.fps > 0.0f) {
+        // containers like WebM/VP9-in-MP4 may omit nb_frames while providing stream/format duration
+        src.n_frames = (int32_t) std::nearbyint((double) src.duration * (double) src.fps);
+    }
     ctx->timestamp_interval_ms = params.timestamp_interval_ms;
     ctx->configure(mtmd_get_video_config(mctx, src.width, src.height, src.n_frames, src.fps), src, params.fps_target);
     if (!ctx->start(src, ctx->frame_indices.empty() ? ctx->fps_target : 0.0f)) {
@@ -1057,15 +1073,15 @@ int32_t mtmd_helper_get_media_meta(const unsigned char * buf, size_t len, mtmd_h
         return 0;
     }
 
-    int nx, ny, nc;
-    if (len <= INT_MAX && stbi_info_from_memory(buf, (int) len, &nx, &ny, &nc)) {
+    int nx, ny;
+    if (wuffs_image_info_from_memory(buf, len, &nx, &ny)) {
         out->type   = MTMD_HELPER_MEDIA_TYPE_IMAGE;
         out->width  = (uint32_t) nx;
         out->height = (uint32_t) ny;
         return 0;
     }
 
-    // webp (not read by stb_image) and video go through the video decoder
+    // webp (not read by Wuffs) and video go through the video decoder
     mtmd_helper_video_init_params params = opt.video_params;
     const bool is_webp = is_webp_file(buf, len);
     if (is_webp && video_builtin_decoder()) {

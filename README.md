@@ -64,7 +64,7 @@ Use the same `-fa on -ctk nvfp4 -ctv nvfp4` flags and leave sparse attention ena
 
 ## Tests
 
-The Windows Release build passed **56 supported CUDA backend cases** on the RTX 5090. The [test definitions](tests/test-backend-ops.cpp) cover packed cache reads and writes, per-group scales, masked keys, partial query tiles, sparse rows, split reductions and an unpadded fallback. The 11 indexer cases cover all four head counts and include three tests with 4,097 strided keys and 1, 32 or 128 query tokens.
+Before this upstream update, the Windows Release build at `a9756bbf0` passed **56 supported CUDA backend cases** on the RTX 5090. The [attention and indexer cases](tests/test-backend-ops/attention.cpp) and [cache tests](tests/test-backend-ops/other.cpp) cover packed cache reads and writes, per-group scales, masked keys, partial query tiles, sparse rows, split reductions and an unpadded fallback. The 11 indexer cases cover all four head counts and include three tests with 4,097 strided keys and 1, 32 or 128 query tokens.
 
 | Test group | Result |
 | --- | ---: |
@@ -181,6 +181,6 @@ The counting prompt is highly predictable. MTP accepted 83 of 86 draft tokens pe
 
 ## Project and license
 
-Based on [ggml-org/llama.cpp at cbd157412](https://github.com/ggml-org/llama.cpp/commit/cbd1574123ad169b0cb8aaa6f0d477728418db36). The [vLLM Qwen4 NVFP4 implementation](https://github.com/vllm-project/vllm/blob/46d586a3fd4a1cfbde1e340c85cb19b230c2d7de/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py) served as a reference. This implementation runs inside ggml without a vLLM dependency.
+Based on [ggml-org/llama.cpp at f863e4313](https://github.com/ggml-org/llama.cpp/commit/f863e4313525bee97d44bd79749cb347f129d511). The [vLLM Qwen4 NVFP4 implementation](https://github.com/vllm-project/vllm/blob/46d586a3fd4a1cfbde1e340c85cb19b230c2d7de/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py) served as a reference. This implementation runs inside ggml without a vLLM dependency.
 
 [RTX 50 build guide](docs/nvfp4-rtx50.md) · [General build options](docs/build.md) · [Server API](tools/server/README.md) · [MIT license](LICENSE)

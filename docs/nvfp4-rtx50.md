@@ -1,6 +1,6 @@
 # NVFP4 FlashAttention on NVIDIA RTX 50 series
 
-This fork is based on [llama.cpp at cbd157412](https://github.com/ggml-org/llama.cpp/commit/cbd1574123ad169b0cb8aaa6f0d477728418db36).
+This fork is based on [llama.cpp at f863e4313](https://github.com/ggml-org/llama.cpp/commit/f863e4313525bee97d44bd79749cb347f129d511).
 The [vLLM Qwen4 NVFP4 attention implementation](https://github.com/vllm-project/vllm/blob/46d586a3fd4a1cfbde1e340c85cb19b230c2d7de/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py) served as a reference. The CUDA kernel runs inside ggml and requires no vLLM installation.
 
 ## Build on Windows x64
