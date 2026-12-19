@@ -1286,6 +1286,7 @@ struct mtmd_model {
     ggml_context_ptr        ctx_data;
     ggml_backend_buffer_ptr buf;
     std::map<ggml_backend_dev_t, size_t> mem_weights;
+    std::map<const ggml_tensor *, ggml_tensor *> weight_scales;
 
     // embeddings
     ggml_tensor * class_embedding = nullptr;

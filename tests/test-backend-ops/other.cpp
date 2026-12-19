@@ -3474,6 +3474,32 @@ struct test_sleep : public test_case {
     }
 };
 
+struct test_internal_mxfp8 : public test_case {
+    std::string vars() override { return "mxfp8_to_f16"; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, 96, 17);
+        ggml_tensor * s = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, 3, 17);
+        ggml_tensor * args[] = { w, s };
+        return ggml_custom_4d(ctx, GGML_TYPE_F16, 96, 17, 1, 1, args, 2, nullptr, GGML_N_TASKS_MAX,
+                const_cast<char *>("ggml_internal_mxfp8_to_f16"));
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I8 || t->type == GGML_TYPE_F8_E4M3) {
+                std::vector<uint8_t> bytes(ggml_nbytes(t));
+                for (size_t i = 0; i < bytes.size(); ++i) {
+                    bytes[i] = t->type == GGML_TYPE_I8 ? 119 + i%12 : (i%127) | ((i%2) << 7);
+                }
+                ggml_backend_tensor_set(t, bytes.data(), 0, bytes.size());
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_CUSTOM: an internal op (see ggml_custom_4d)
 struct test_internal_saxpy : public test_case {
     const std::array<int64_t, 4> ne;
@@ -4973,6 +4999,7 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_fill(2.0f, GGML_TYPE_F32, { 96, 4, 1, 1 }, 37));
     test_cases.emplace_back(new test_fill(2.0f, GGML_TYPE_F16, { 303, 7, 1, 1 }, 3));
 
+    test_cases.emplace_back(new test_internal_mxfp8());
     test_cases.emplace_back(new test_internal_saxpy());
     test_cases.emplace_back(new test_internal_saxpy({ 1000, 3, 1, 1 }, -0.5f));
 

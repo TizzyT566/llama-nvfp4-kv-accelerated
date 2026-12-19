@@ -357,6 +357,9 @@ struct test_mul_mat_w4a8 : public test_mul_mat {
     }
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
+        if (prec == GGML_PREC_F16) {
+            return "MUL_MAT_W4A16";
+        }
         return prec == GGML_PREC_Q4 ? "MUL_MAT_W4A4_REQ" : "MUL_MAT_W4A8";
     }
 };
@@ -1042,6 +1045,9 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     }
 
     // FP4 activation precision (default = native W4A4, src1 GGML_PREC_Q8 = W4A8)
+    for (int n : {1, 17, 128}) {
+        test_cases.emplace_back(new test_mul_mat_w4a8(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, n, 1536, {1,1}, {1,1}, GGML_PREC_F16));
+    }
     test_cases.emplace_back(new test_mul_mat_w4a8(GGML_TYPE_NVFP4, GGML_TYPE_F32, 32,  1, 256));
     test_cases.emplace_back(new test_mul_mat_w4a8(GGML_TYPE_NVFP4, GGML_TYPE_F32, 32, 32, 256));
     test_cases.emplace_back(new test_mul_mat_w4a8(GGML_TYPE_NVFP4, GGML_TYPE_F32, 64, 16, 512));

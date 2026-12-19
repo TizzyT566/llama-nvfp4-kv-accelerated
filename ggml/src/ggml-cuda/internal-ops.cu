@@ -1,4 +1,5 @@
 #include "common-context.cuh"
+#include "common-float.cuh"
 #include "common-launch.cuh"
 #include "internal-ops.cuh"
 #include "top-k-mask.cuh"
@@ -1085,6 +1086,28 @@ static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
         (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
 }
 
+static __global__ void mxfp8_to_f16(const uint8_t * w, const uint8_t * s, half * dst, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[i] = __float2half(ggml_cuda_f8_e4m3_to_fp32(w[i]) * ggml_cuda_e8m0_to_fp32(s[i/32]));
+    }
+}
+
+static bool ggml_cuda_mxfp8_to_f16_supported(const ggml_tensor * op) {
+    const ggml_tensor * w = op->src[0];
+    const ggml_tensor * s = op->src[1];
+    return w && s && w->type == GGML_TYPE_F8_E4M3 && s->type == GGML_TYPE_I8 && op->type == GGML_TYPE_F16 &&
+        ggml_are_same_shape(w, op) && ggml_nelements(w) % 32 == 0 && ggml_nelements(s) == ggml_nelements(w)/32 &&
+        ggml_is_contiguous(w) && ggml_is_contiguous(s) && ggml_is_contiguous(op);
+}
+
+static void ggml_cuda_mxfp8_to_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const int64_t n = ggml_nelements(dst);
+    constexpr int threads = 256;
+    mxfp8_to_f16<<<(n + threads - 1)/threads, threads, 0, ctx.stream()>>>(
+            (const uint8_t *) dst->src[0]->data, (const uint8_t *) dst->src[1]->data, (half *) dst->data, n);
+}
+
 struct ggml_cuda_internal_op {
     const char * id;
     bool (*supported)(const ggml_tensor * op);
@@ -1092,6 +1115,7 @@ struct ggml_cuda_internal_op {
 };
 
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
+    { "ggml_internal_mxfp8_to_f16", ggml_cuda_mxfp8_to_f16_supported,          ggml_cuda_mxfp8_to_f16          },
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS

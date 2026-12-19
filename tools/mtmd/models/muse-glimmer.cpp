@@ -1,7 +1,19 @@
 #include "models.h"
 
 ggml_tensor * mtmd_graph_muse_glimmer::build_mm(ggml_tensor * w, ggml_tensor * x) const {
-    ggml_tensor * cur = ggml_mul_mat(ctx0, w, x);
+    ggml_tensor * cur;
+    if (w->type == GGML_TYPE_NVFP4) {
+        cur = ggml_mul_mat_ext(ctx0, w, x, model.weight_scales.at(w), nullptr);
+        ggml_prec_set_src(cur, GGML_PREC_F16, 1); // W4A16
+    } else {
+        if (w->type == GGML_TYPE_F8_E4M3) {
+            // Keep MXFP8 resident. The graph allocator reuses the FP16 workspace between projections.
+            ggml_tensor * args[] = { w, model.weight_scales.at(w) };
+            w = ggml_custom_4d(ctx0, GGML_TYPE_F16, w->ne[0], w->ne[1], 1, 1, args, 2,
+                    nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_mxfp8_to_f16"));
+        }
+        cur = ggml_mul_mat(ctx0, w, x);
+    }
     ggml_prec_set_acc(cur, GGML_PREC_BF16);
     return cur;
 }

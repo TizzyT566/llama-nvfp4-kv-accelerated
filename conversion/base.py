@@ -2185,7 +2185,11 @@ class TextModel(ModelBase):
             if config.get("tokenizer_class") != "TokenizersBackend" or config.get("auto_map"):
                 raise ValueError(f"TokenizersBackend fallback requires tokenizer_class=TokenizersBackend and no auto_map in {tokenizer_config}") from exc
             # Transformers 4 uses PreTrainedTokenizerFast for this backend.
-            tokenizer = PreTrainedTokenizerFast.from_pretrained(self.dir_model)
+            if isinstance(config.get("extra_special_tokens"), list):
+                # Transformers 5 serializes this list in tokenizer.json. Transformers 4 expects a dict here.
+                tokenizer = PreTrainedTokenizerFast(tokenizer_file=str(self.dir_model / "tokenizer.json"))
+            else:
+                tokenizer = PreTrainedTokenizerFast.from_pretrained(self.dir_model)
         assert tokenizer is not None
         vocab_size = self.hparams.get("vocab_size", len(tokenizer.vocab))
         assert max(tokenizer.vocab.values()) < vocab_size

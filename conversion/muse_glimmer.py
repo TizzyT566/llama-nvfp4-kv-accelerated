@@ -8,7 +8,7 @@ import torch
 if TYPE_CHECKING:
     from torch import Tensor
 
-from .base import MmprojModel, ModelBase, TextModel, gguf
+from .base import LazyTorchTensor, MmprojModel, ModelBase, TextModel, gguf
 
 
 def _unpermute_for_rope(tensor: "Tensor", n_heads: int) -> "Tensor":
@@ -35,10 +35,9 @@ class MuseGlimmerModel(TextModel):
     def set_vocab(self):
         self._set_vocab_gpt2()
 
-        from transformers import AutoTokenizer
-        tok = AutoTokenizer.from_pretrained(self.dir_model)
-        assert tok is not None
-        eot_id = tok.convert_tokens_to_ids("<|eot|>")
+        from tokenizers import Tokenizer
+        tok = Tokenizer.from_file(str(self.dir_model / "tokenizer.json"))
+        eot_id = tok.token_to_id("<|eot|>")
         if isinstance(eot_id, int) and eot_id >= 0:
             self.gguf_writer.add_eot_token_id(eot_id)
 
@@ -50,6 +49,23 @@ class MuseGlimmerModel(TextModel):
         self.gguf_writer.add_logit_scale(hparams["output_multiplier"])
         self.gguf_writer.add_sliding_window(hparams["sliding_window"])
         self.gguf_writer.add_sliding_window_pattern([t == "sliding_attention" for t in hparams["layer_types"]])
+
+    def _repack_nvfp4(self, name: str, weight: Tensor, scale: Tensor, scale2: Tensor, input_scale: Tensor):
+        # The packed path bypasses modify_tensors. Move each Q/K row with its block scales.
+        if name.endswith((".self_attn.q_proj.weight", ".self_attn.k_proj.weight")):
+            is_q = name.endswith(".q_proj.weight")
+            heads = int(self.hparams["num_attention_heads" if is_q else "num_key_value_heads"])
+            weight = _unpermute_for_rope(weight, heads)
+            scale = _unpermute_for_rope(scale.view(torch.uint8), heads).view(scale.dtype)
+            if is_q:
+                for norm_name, norm in self._qk_norms(int(name.split(".layers.")[1].split(".")[0])):
+                    self.gguf_writer.add_tensor(norm_name, norm.numpy())
+        super()._repack_nvfp4(name, weight, scale, scale2, input_scale)
+
+    def _qk_norms(self, bid: int) -> Iterable[tuple[str, Tensor]]:
+        for kind, factor in (("q", float(self.hparams["qk_scale_factor"])), ("k", 1.0)):
+            norm_name = self.map_tensor_name(f"model.layers.{bid}.self_attn.{kind}_norm.weight")
+            yield norm_name, torch.full((self.hparams["head_dim"],), factor, dtype=torch.float32)
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         shift = self.norm_shift(name)
@@ -65,16 +81,7 @@ class MuseGlimmerModel(TextModel):
         # Synthesize QK-norm weights to absorb qk_scale_factor.
         # MuseGlimmer implementation: scaleless RMSNorm followed by qk_scale_factor..
         if bid is not None and name.endswith(f"model.layers.{bid}.self_attn.q_proj.weight"):
-            head_dim = self.hparams["head_dim"]
-            q_scale = float(self.hparams["qk_scale_factor"])
-            yield (
-                self.map_tensor_name(f"model.layers.{bid}.self_attn.q_norm.weight"),
-                torch.full((head_dim,), q_scale, dtype=torch.float32),
-            )
-            yield (
-                self.map_tensor_name(f"model.layers.{bid}.self_attn.k_norm.weight"),
-                torch.ones((head_dim,), dtype=torch.float32),
-            )
+            yield from self._qk_norms(bid)
 
         yield from super().modify_tensors(data_torch, name, bid)
 
@@ -82,6 +89,28 @@ class MuseGlimmerModel(TextModel):
 @ModelBase.register("MuseGlimmerForConditionalGeneration")
 @ModelBase.example("meta-models/Muse-Glimmer-30B")
 class MuseGlimmerVisionModel(MmprojModel):
+    def _generate_nvfp4_tensors(self):
+        # ModelOpt mixes NVFP4 fc1 with E4M3 weights and one raw E8M0 byte per 32 values.
+        super()._generate_nvfp4_tensors()
+        assert self.hparams_vision is not None
+        for key in list(self.model_tensors):
+            if not key.endswith(".weight_scale_inv"):
+                continue
+            name = key.removesuffix("_scale_inv")
+            weight = LazyTorchTensor.to_eager(self.model_tensors[name]())
+            scale = LazyTorchTensor.to_eager(self.model_tensors[key]())
+            if weight.dtype != torch.float8_e4m3fn or scale.dtype != torch.uint8 or scale.ndim != 2 or weight.shape != (scale.shape[0], 32 * scale.shape[1]):
+                raise ValueError(f"Expected MXFP8 1x32 blocks for {name}")
+            weight = weight.view(torch.uint8)
+            if name.endswith((".attn.q_proj.weight", ".attn.k_proj.weight")):
+                heads = int(self.hparams_vision["num_attention_heads"])
+                weight = _unpermute_for_rope(weight, heads)
+                scale = _unpermute_for_rope(scale, heads)
+            mapped = self.map_tensor_name(name)
+            self.gguf_writer.add_tensor(mapped, weight.numpy(), raw_dtype=gguf.GGMLQuantizationType.F8_E4M3)
+            self.gguf_writer.add_tensor(mapped.removesuffix(".weight") + ".scale", scale.view(torch.int8).numpy())
+            del self.model_tensors[name], self.model_tensors[key]
+
     def get_vision_config(self) -> dict[str, Any] | None:
         c = self.global_config.get("vision_config")
         if not c:

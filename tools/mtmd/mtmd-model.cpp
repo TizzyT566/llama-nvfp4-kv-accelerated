@@ -2311,6 +2311,23 @@ struct mtmd_model_loader {
             case PROJECTOR_TYPE_MUSE_GLIMMER:
             case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
                 {
+                    for (const auto & layer : model.layers) {
+                        for (auto * w : { layer.q_w, layer.k_w, layer.v_w, layer.o_w, layer.ff_up_w, layer.ff_down_w }) {
+                            if (!w || !ggml_needs_scale(w->type)) {
+                                continue;
+                            }
+                            const std::string name = w->name;
+                            auto * scale = get_tensor(name.substr(0, name.rfind('.')) + ".scale");
+                            const bool nvfp4 = w->type == GGML_TYPE_NVFP4 && scale->type == GGML_TYPE_F32 && ggml_is_scalar(scale);
+                            const bool mxfp8 = w->type == GGML_TYPE_F8_E4M3 && scale->type == GGML_TYPE_I8 &&
+                                ggml_is_matrix(w) && ggml_is_matrix(scale) && w->ne[0] % 32 == 0 &&
+                                scale->ne[0] == w->ne[0]/32 && scale->ne[1] == w->ne[1];
+                            if (!nvfp4 && !mxfp8) {
+                                throw std::runtime_error("invalid Muse Glimmer scale for " + name);
+                            }
+                            model.weight_scales.emplace(w, scale);
+                        }
+                    }
                     // 3-linear MLP: fc -> erf-GELU -> proj -> erf-GELU -> vision_proj (into LLM residual dim)
                     model.mm_0_w = get_tensor(mtmd_format(TN_LLAVA_PROJ, 0, "weight"));
                     model.mm_1_w = get_tensor(mtmd_format(TN_LLAVA_PROJ, 1, "weight"));

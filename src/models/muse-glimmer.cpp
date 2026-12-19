@@ -23,6 +23,13 @@ void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
     LLAMA_LOAD_LOCALS;
 
     tok_embd    = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,  "weight"), {n_embd, n_vocab}, 0);
+    if (tok_embd->type == GGML_TYPE_NVFP4) {
+        auto * scale = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "scale"), {1}, 0);
+        if (scale->type != GGML_TYPE_F32) {
+            throw std::runtime_error("Muse Glimmer token_embd.scale must be F32");
+        }
+        w_scales.scale[tok_embd] = scale;
+    }
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
     output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
 

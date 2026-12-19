@@ -2921,6 +2921,13 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     // TODO: when lora is active, this is likely going to cause issues similar to https://github.com/ggml-org/llama.cpp/pull/30160
     //       need to add lora tests and refactor the logic to make the lora GET_ROWS go at the front of the graph
     auto build_tok = [&](ggml_tensor * cur, ggml_tensor * ids) {
+        // GET_ROWS decodes NVFP4 block scales. Apply the table scale to token rows before mixing in image embeddings.
+        if (tok_embd->type == GGML_TYPE_NVFP4) {
+            if (ggml_tensor * scale = get_weight_scale(tok_embd)) {
+                cur = ggml_mul(ctx0, cur, scale);
+            }
+        }
+
         // a Hadamard-latent table stores rotated rows: restore the primal basis, h = s * (H z)
         if (hdmd) {
             if (const auto it = hdmd->inv.find(tok_embd); it != hdmd->inv.end()) {

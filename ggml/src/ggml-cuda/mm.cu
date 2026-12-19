@@ -440,6 +440,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
 
+    // NVFP4 W4A16 needs the 16-bit GEMM path. MMQ and MMVQ quantize the activations.
+    if (src0->type == GGML_TYPE_NVFP4 && ggml_prec_get_src(dst, 1) == GGML_PREC_F16) {
+        return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+    }
+
     // mmvq and mmq can fold the weight scale (src[2]) into their epilogue for NVFP4 per-tensor scales, few-row mmq for F8_E4M3
     const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
         (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_F8_E4M3) && ggml_nelements(ggml_get_src_scale(dst, 0)) == 1;

@@ -12458,12 +12458,35 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+// One E8M0 scale byte per block of 32 signed E4M3 values.
+static void ggml_compute_forward_internal_mxfp8_to_f16(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * w = dst->src[0];
+    const ggml_tensor * s = dst->src[1];
+    GGML_ASSERT(w->type == GGML_TYPE_F8_E4M3 && s->type == GGML_TYPE_I8 && dst->type == GGML_TYPE_F16);
+    GGML_ASSERT(ggml_are_same_shape(w, dst) && ggml_nelements(w) % 32 == 0 && ggml_nelements(s) == ggml_nelements(w)/32);
+    GGML_ASSERT(ggml_is_contiguous(w) && ggml_is_contiguous(s) && ggml_is_contiguous(dst));
+    const auto * weights = (const uint8_t *) w->data;
+    const auto * scales  = (const uint8_t *) s->data;
+    auto * out = (ggml_fp16_t *) dst->data;
+    const int64_t nb = ggml_nelements(s);
+    for (int64_t b = nb*params->ith/params->nth; b < nb*(params->ith + 1)/params->nth; ++b) {
+        const float d = ggml_e8m0_to_fp32(scales[b]);
+        for (int j = 0; j < 32; ++j) {
+            const int64_t i = 32*b + j;
+            out[i] = GGML_CPU_FP32_TO_FP16(ggml_f8_e4m3_to_fp32(weights[i]) * d);
+        }
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
     const char         * id;
     ggml_internal_op_fun fun;
 } ggml_internal_ops[] = {
+    { "ggml_internal_mxfp8_to_f16", ggml_compute_forward_internal_mxfp8_to_f16 },
     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
 };
