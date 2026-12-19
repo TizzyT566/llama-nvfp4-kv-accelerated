@@ -7,6 +7,7 @@
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
+#include "internal-ops.cuh"
 #include "mm.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
@@ -2015,6 +2016,19 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    if (node->op == GGML_OP_CUSTOM && ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_CUSTOM, GGML_OP_MUL_MAT }, { i + 1 })) {
+        const char * id = ggml_internal_op_id(node);
+        ggml_tensor * mm = cgraph->nodes[i + 1];
+        const int output = i + 1;
+        if (id && strcmp(id, "ggml_internal_mxfp8_to_f16") == 0 && mm->src[0] == node && mm->src[1] != node &&
+                ggml_prec_get_src(mm, 1) == GGML_PREC_Q8 && ggml_prec_get_acc(mm) != GGML_PREC_F32 &&
+                !mm->src[2] && !mm->src[3] && !ggml_cuda_internal_async_reads(*cuda_ctx, mm) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, &output, 1, nullptr, true) &&
+                ggml_cuda_mul_mat_mxfp8(*cuda_ctx, mm)) {
+            return 1;
+        }
+    }
 
     if (node->op == GGML_OP_GET_ROWS) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {

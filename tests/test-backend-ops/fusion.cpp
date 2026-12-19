@@ -4106,12 +4106,69 @@ struct test_l2_norm_batch : public test_case {
     }
 };
 
+struct test_mxfp8_mul_mat : public test_case {
+    const int m, n, k;
+    const bool allow_fp8, exact;
+
+    test_mxfp8_mul_mat(int m, int n, int k, bool allow_fp8, bool exact = true) :
+        m(m), n(n), k(k), allow_fp8(allow_fp8), exact(exact) {}
+
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_MXFP8"; }
+    std::string vars() override { return VARS_TO_STR5(m, n, k, allow_fp8, exact); }
+    bool run_whole_graph() override { return true; }
+    // The reference keeps FP16 activations. Allow E4M3 rounding only on the random inputs.
+    double max_nmse_err() override { return exact ? 1e-7 : 1e-3; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, k, m);
+        ggml_tensor * s = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, k / 32, m);
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(x, "activations");
+        ggml_tensor * args[] = { w, s };
+        ggml_tensor * decoded = ggml_custom_4d(ctx, GGML_TYPE_F16, k, m, 1, 1, args, 2, nullptr, GGML_N_TASKS_MAX,
+                const_cast<char *>("ggml_internal_mxfp8_to_f16"));
+        ggml_tensor * out = ggml_mul_mat(ctx, decoded, x);
+        ggml_prec_set_src(out, allow_fp8 ? GGML_PREC_Q8 : GGML_PREC_F16, 1);
+        ggml_prec_set_acc(out, GGML_PREC_BF16);
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(42);
+        for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I8 || t->type == GGML_TYPE_F8_E4M3) {
+                std::vector<uint8_t> data(ggml_nbytes(t));
+                for (auto & v : data) {
+                    v = t->type == GGML_TYPE_I8 ? 118 + rng() % 8 : (rng() % 127) | ((rng() & 1) << 7);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size());
+            } else if (exact && strcmp(t->name, "activations") == 0) {
+                // Exact E4M3 values across multiple scale tiles and all-zero blocks.
+                std::vector<float> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); ++i) {
+                    const int block = i / 32;
+                    const float x = (int) (rng() % 29) - 14;
+                    data[i] = block % 17 == 0 ? 0.0f : std::ldexp(x, block % 9 - 8);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 #ifdef _MSC_VER
 // Workaround long compile time with msvc
 #pragma optimize("", off)
 #endif
 
 void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    test_cases.emplace_back(new test_mxfp8_mul_mat(256, 132, 384, true));
+    test_cases.emplace_back(new test_mxfp8_mul_mat(128, 128, 128, true));
+    test_cases.emplace_back(new test_mxfp8_mul_mat(128, 420, 1536, true, false));
+    test_cases.emplace_back(new test_mxfp8_mul_mat(128,  16,  96, true));  // unaligned K
+    test_cases.emplace_back(new test_mxfp8_mul_mat(128,  16, 256, false)); // explicit FP16 input
 
     // fused relu + sqr (squared ReLU)
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {

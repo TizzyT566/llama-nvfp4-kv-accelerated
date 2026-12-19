@@ -62,6 +62,20 @@ On the RTX 5090, CUDA traces confirmed the native kernel during Qwen4 generation
 
 Use the same `-fa on -ctk nvfp4 -ctv nvfp4` flags and leave sparse attention enabled (the default). The fused indexer runs when compressed rows are visible and the mask is FP16. CUDA supports 128 channels per index head with 4, 16, 32 or 64 heads. The indexer unpacks keys inside the kernel to FP16 for matrix operations or FP32 for the vector and tiled paths.
 
+### Muse Glimmer 1.5 vision on Blackwell
+
+The CUDA backend can run the vision encoder's MXFP8 projections directly on Blackwell with CUDA 12.8 or newer and a compatible cuBLASLt library. Use the GGUF projector that stores E4M3 weights and E8M0 block scales. No launch flag is needed.
+
+For each eligible projection the backend packs the existing weight scales into cuBLASLt tiles, quantizes each group of 32 activations to E4M3 with a shared E8M0 scale and accumulates in FP32. The normal FP16 decode path remains available when the device, tensor layout or cuBLASLt algorithm does not support the fused operation. This only affects the vision encoder.
+
+Activation rounding can change image embeddings and generated answers. To compare with the FP16 path in PowerShell, set `$env:GGML_CUDA_DISABLE_MXFP8 = '1'` before starting the process. Set it to `'0'` to restore automatic selection. Debug logs include `native MXFP8` when the backend issues these operations or records them in a CUDA graph.
+
+To check both paths, run the following command with each setting.
+
+```powershell
+.\build-rtx50\bin\test-backend-ops.exe test -b CUDA0 -o MUL_MAT_MXFP8,ggml_internal_mxfp8_to_f16
+```
+
 ## Tests
 
 Before this upstream update, the Windows Release build at `a9756bbf0` passed **56 supported CUDA backend cases** on the RTX 5090. The [attention and indexer cases](tests/test-backend-ops/attention.cpp) and [cache tests](tests/test-backend-ops/other.cpp) cover packed cache reads and writes, per-group scales, masked keys, partial query tiles, sparse rows, split reductions and an unpadded fallback. The 11 indexer cases cover all four head counts and include three tests with 4,097 strided keys and 1, 32 or 128 query tokens.

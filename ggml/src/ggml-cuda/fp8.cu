@@ -5,6 +5,8 @@
 #include "convert.cuh"
 #include "fp8.cuh"
 
+#include <cstdlib>
+
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
 
 template <typename src_t>
@@ -221,6 +223,139 @@ bool ggml_cuda_mul_mat_fp8(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const ggml_tensor * weight_scale) {
     GGML_UNUSED_VARS(ctx, src0, src1, dst, weight_scale);
+    return false;
+}
+
+#endif
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
+
+// cuBLASLt stores E8M0 scales in 128-row by 4-block tiles. Within a tile each
+// group of four consecutive bytes belongs to the same row.
+static __device__ __forceinline__ int mxfp8_scale_offset(int row, int block, int blocks_per_row) {
+    const int tile = (row / 128) * (blocks_per_row / 4) + block / 4;
+    return tile * 512 + (row % 32) * 16 + ((row / 32) % 4) * 4 + block % 4;
+}
+
+static __global__ void mxfp8_pack_scales(const uint32_t * src, uint32_t * dst, int rows, int groups) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < rows * groups) {
+        dst[mxfp8_scale_offset(i / groups, (i % groups) * 4, groups * 4) / 4] = src[i];
+    }
+}
+
+// One warp per group of 32 activations. Round the scale up to a power of two so
+// the largest absolute value fits in E4M3. GGUF weights are already in E4M3.
+template<typename T>
+static __global__ void mxfp8_quantize(const T * x, uint8_t * out, uint8_t * scales, int n, int k) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * k) {
+        return;
+    }
+    const float v = ggml_cuda_cast<float>(x[i]);
+    const float amax = warp_reduce_max(fabsf(v));
+    const uint8_t e = amax > 0.0f && isfinite(amax)
+        ? __nv_cvt_float_to_e8m0(amax / 448.0f, __NV_SATFINITE, cudaRoundPosInf) : 127;
+    if (i % 32 == 0) {
+        scales[mxfp8_scale_offset(i / k, (i % k) / 32, k / 32)] = e;
+    }
+    // Invert the biased exponent without dividing by a potentially subnormal scale.
+    const float inv_scale = __uint_as_float((254u - e) << 23);
+    out[i] = ggml_cuda_fp32_to_f8_e4m3(v * inv_scale);
+}
+
+bool ggml_cuda_mul_mat_mxfp8(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    static const bool disabled = [] {
+        const char * env = std::getenv("GGML_CUDA_DISABLE_MXFP8");
+        return env && std::atoi(env) != 0;
+    }();
+    // Block scaling is available on Blackwell (including SM100 and SM120).
+    if (disabled || ggml_cuda_info().devices[ctx.device].cc < 1000) {
+        return false;
+    }
+    const ggml_tensor * w = dst->src[0]->src[0];
+    const ggml_tensor * s = dst->src[0]->src[1];
+    const ggml_tensor * x = dst->src[1];
+    if (w->type != GGML_TYPE_F8_E4M3 || s->type != GGML_TYPE_I8 || dst->type != GGML_TYPE_F32 ||
+            (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_BF16) ||
+            !ggml_is_matrix(w) || !ggml_is_matrix(s) || !ggml_is_matrix(x) || !ggml_is_matrix(dst) ||
+            !ggml_is_contiguous(w) || !ggml_is_contiguous(s) || !ggml_is_contiguous(x) || !ggml_is_contiguous(dst) ||
+            w->ne[0] % 128 || w->ne[1] % 128 || s->ne[0] != w->ne[0] / 32 || s->ne[1] != w->ne[1] ||
+            !ggml_cuda_is_aligned(w, 16) || !ggml_cuda_is_aligned(s, 4) || !ggml_cuda_is_aligned(dst, 16) ||
+            ggml_nelements(w) > INT_MAX || ggml_nelements(x) > INT_MAX) {
+        return false;
+    }
+    const int m = w->ne[1], n = x->ne[1], k = w->ne[0];
+    const int threads = 256;
+    cudaStream_t stream = ctx.stream();
+    ggml_cuda_pool_alloc<uint8_t> a_scale(ctx.pool(), (size_t) m * (k / 32));
+    ggml_cuda_pool_alloc<uint8_t> b_scale(ctx.pool(), (size_t) GGML_PAD(n, 128) * (k / 32));
+    ggml_cuda_pool_alloc<uint8_t> b(ctx.pool(), (size_t) n * k);
+
+    cublasLtMatmulDesc_t op;
+    cublasLtMatrixLayout_t la, lb, ld;
+    CUBLAS_CHECK(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&la, CUDA_R_8F_E4M3, k, m, k));
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&lb, CUDA_R_8F_E4M3, k, n, k));
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&ld, CUDA_R_32F, m, n, m));
+    const cublasOperation_t trans = CUBLAS_OP_T;
+    const cublasLtMatmulMatrixScale_t mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &trans, sizeof(trans)));
+    // An older runtime library can lack these attributes even on a supported device.
+    if (cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &mode, sizeof(mode)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &mode, sizeof(mode)) != CUBLAS_STATUS_SUCCESS) {
+        fp8_destroy_matmul(op, la, lb, ld);
+        return false;
+    }
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_scale.ptr, sizeof(a_scale.ptr)));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_scale.ptr, sizeof(b_scale.ptr)));
+
+    cublasLtMatmulPreference_t pref;
+    const size_t limit = 32 * 1024 * 1024;
+    CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
+    CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &limit, sizeof(limit)));
+    cublasLtMatmulHeuristicResult_t plan;
+    int count = 0;
+    cublasLtHandle_t handle = ctx.cublaslt_handle();
+    const cublasStatus_t status = cublasLtMatmulAlgoGetHeuristic(handle, op, la, lb, ld, ld, pref, 1, &plan, &count);
+    CUBLAS_CHECK(cublasLtMatmulPreferenceDestroy(pref));
+    if (status != CUBLAS_STATUS_SUCCESS || count == 0 || plan.state != CUBLAS_STATUS_SUCCESS) {
+        fp8_destroy_matmul(op, la, lb, ld);
+        return false;
+    }
+
+    ggml_cuda_pool_alloc<uint8_t> scratch(ctx.pool());
+    if (plan.workspaceSize) {
+        scratch.alloc(plan.workspaceSize);
+    }
+    mxfp8_pack_scales<<<(m * (k / 128) + threads - 1) / threads, threads, 0, stream>>>(
+        (const uint32_t *) s->data, (uint32_t *) a_scale.ptr, m, k / 128);
+    if (n % 128) {
+        CUDA_CHECK(cudaMemsetAsync(b_scale.ptr + (n / 128) * 128 * (k / 32), 0, 128 * (k / 32), stream));
+    }
+    const int blocks = ((int64_t) n * k + threads - 1) / threads;
+    if (x->type == GGML_TYPE_F32) {
+        mxfp8_quantize<<<blocks, threads, 0, stream>>>((const float *) x->data, b.ptr, b_scale.ptr, n, k);
+    } else {
+        mxfp8_quantize<<<blocks, threads, 0, stream>>>((const nv_bfloat16 *) x->data, b.ptr, b_scale.ptr, n, k);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    const float alpha = 1.0f, beta = 0.0f;
+    const cublasStatus_t result = cublasLtMatmul(handle, op, &alpha, w->data, la, b.ptr, lb, &beta,
+            dst->data, ld, dst->data, ld, &plan.algo, scratch.ptr, plan.workspaceSize, stream);
+    fp8_destroy_matmul(op, la, lb, ld);
+    if (result == CUBLAS_STATUS_NOT_SUPPORTED || result == CUBLAS_STATUS_ARCH_MISMATCH) {
+        return false;
+    }
+    CUBLAS_CHECK(result);
+    GGML_LOG_DEBUG("%s: native MXFP8 %s M=%d N=%d K=%d\n", __func__, w->name, m, n, k);
+    return true;
+}
+
+#else
+
+bool ggml_cuda_mul_mat_mxfp8(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    GGML_UNUSED_VARS(ctx, dst);
     return false;
 }
 
