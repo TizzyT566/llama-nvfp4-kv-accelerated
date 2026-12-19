@@ -1348,6 +1348,8 @@ struct llm_graph_context {
     // inputs
     //
 
+    ggml_tensor * scale_token_rows(ggml_tensor * tok_embd, ggml_tensor * rows) const;
+
     // tok_scale: applied to token rows only
     ggml_tensor * build_inp_embd(ggml_tensor * tok_embd, float tok_scale = 1.0f) const;
 

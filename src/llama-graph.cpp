@@ -2858,6 +2858,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     return moe_out;
 }
 
+ggml_tensor * llm_graph_context::scale_token_rows(ggml_tensor * tok_embd, ggml_tensor * rows) const {
+    // GET_ROWS decodes the NVFP4 block scales. The table scale may belong to the target model.
+    if (tok_embd->type == GGML_TYPE_NVFP4) {
+        if (ggml_tensor * scale = get_weight_scale(tok_embd)) {
+            return ggml_mul(ctx0, rows, scale);
+        }
+    }
+    return rows;
+}
+
 // input embeddings with optional lora
 ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float tok_scale) const {
     const int64_t n_embd_inp = hparams.n_embd_inp();
@@ -2921,12 +2931,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     // TODO: when lora is active, this is likely going to cause issues similar to https://github.com/ggml-org/llama.cpp/pull/30160
     //       need to add lora tests and refactor the logic to make the lora GET_ROWS go at the front of the graph
     auto build_tok = [&](ggml_tensor * cur, ggml_tensor * ids) {
-        // GET_ROWS decodes NVFP4 block scales. Apply the table scale to token rows before mixing in image embeddings.
-        if (tok_embd->type == GGML_TYPE_NVFP4) {
-            if (ggml_tensor * scale = get_weight_scale(tok_embd)) {
-                cur = ggml_mul(ctx0, cur, scale);
-            }
-        }
+        cur = scale_token_rows(tok_embd, cur);
 
         // a Hadamard-latent table stores rotated rows: restore the primal basis, h = s * (H z)
         if (hdmd) {

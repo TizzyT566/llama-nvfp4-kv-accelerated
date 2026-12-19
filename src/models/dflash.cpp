@@ -514,9 +514,13 @@ ggml_tensor * llama_model_dflash::graph_base::build_inp_tokens() {
 ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tokens) {
     const float kq_scale = hparams.f_attention_scale != 0.0f ? hparams.f_attention_scale : 1.0f/sqrtf(float(n_embd_head));
 
-    ggml_tensor * inpL = model.dspark_mask_embd
-        ? build_dspark_inp_block(*this, model, inp_tokens)
-        : ggml_get_rows(ctx0, get_tok_embd(*this, model), inp_tokens);
+    ggml_tensor * inpL;
+    if (model.dspark_mask_embd) {
+        inpL = build_dspark_inp_block(*this, model, inp_tokens);
+    } else {
+        ggml_tensor * tok_embd = get_tok_embd(*this, model);
+        inpL = scale_token_rows(tok_embd, ggml_get_rows(ctx0, tok_embd, inp_tokens));
+    }
     if (model.tok_norm && !model.dspark_mask_embd) {
         inpL = build_norm(inpL, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
     }
